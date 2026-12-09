@@ -22,6 +22,8 @@ Install requirements:
 
 from __future__ import annotations
 
+# FAST BACKEND READ OPTIMIZATION: single paper-space entity snapshot per layout; no UI changes.
+
 import ctypes
 import csv
 import json
@@ -18280,6 +18282,8 @@ force_method = convert_dwg_to_pdf_with_force_method
 # -----------------------------------------------------------------------------
 CPC_AC_PLOT_TYPE_WINDOW = 4
 CPC_PDF_MIN_SIZE = 1000
+CPC_FAILED_LAYOUT_RETRY_PASSES = 5
+CPC_FAILED_DWG_RETRY_PASSES = 5
 
 def _cpc_com_get(obj: Any, attr: str, default: Any = None) -> Any:
     try:
@@ -18327,99 +18331,547 @@ def _cpc_read_custom_scale(layout: Any) -> Optional[List[float]]:
         pass
     return None
 
-def _cpc_capture_master(layout: Any, dwg: Path) -> Dict[str, Any]:
-    m: Dict[str, Any] = {"source_dwg": str(dwg), "source_layout": str(_cpc_com_get(layout, "Name", ""))}
-    for attr in ["ConfigName","CanonicalMediaName","StyleSheet","PlotWithPlotStyles","PlotWithLineweights","PlotType","UseStandardScale","StandardScale","CenterPlot","PlotRotation","PlotPaperUnits","PaperUnits","ScaleLineweights","PlotHidden","PlotViewportBorders","PlotTransparency"]:
-        v = _cpc_com_get(layout, attr, None)
-        if isinstance(v, (str, int, float, bool)) or v is None:
-            m[attr] = v
+def _cpc_capture_master(plot_config: Any, dwg: Path, doc: Any = None, settings: Optional[dict] = None, log: Optional[Callable[[str, str], None]] = None, source_layout: str = "") -> Dict[str, Any]:
+    """Capture one NAMED Page Setup as an immutable CAD Plot Center profile.
+
+    Named Page Setups live in Document.PlotConfigurations and persist in the DWG.
+    This deliberately avoids <Previous plot> and temporary Plot-dialog state.
+    """
+    settings = settings or {}
+    name = str(_cpc_com_get(plot_config, "Name", "") or "").strip()
+    m: Dict[str, Any] = {
+        "source_dwg": str(dwg),
+        "source_layout": str(source_layout or ""),
+        "source_page_setup": name,
+        "profile_source": "Named AutoCAD Page Setup (persistent PlotConfiguration)",
+    }
+    if not name:
+        raise RuntimeError("Selected Page Setup has no name.")
+
+    # Refresh the Page Setup's device information before reading canonical values.
+    try:
+        force_call_retry(lambda: plot_config.RefreshPlotDeviceInfo(), retries=4, delay=0.4)
+    except Exception:
+        pass
+
+    attrs = [
+        "ConfigName", "CanonicalMediaName", "StyleSheet", "PlotType", "CenterPlot",
+        "UseStandardScale", "StandardScale", "PlotRotation", "PlotPaperUnits", "PaperUnits",
+        "PlotWithPlotStyles", "PlotWithLineweights", "ScaleLineweights", "PlotHidden",
+        "PlotViewportBorders", "PlotTransparency",
+    ]
+    for attr in attrs:
+        m[attr] = _cpc_com_get(plot_config, attr, None)
+
+    m["WindowToPlot"] = _cpc_read_window(plot_config)
+    m["PlotOrigin"] = _cpc_read_origin(plot_config)
+    m["CustomScaleTuple"] = _cpc_read_custom_scale(plot_config)
+
+    if doc is not None:
+        try:
+            m["PSTYLEMODE"] = int(doc.GetVariable("PSTYLEMODE"))
+        except Exception:
+            m["PSTYLEMODE"] = None
+    else:
+        m["PSTYLEMODE"] = None
+
+    # Validate the Page Setup's style against what AutoCAD reports now. Do not
+    # substitute P189/monochrome or any other style: the named Page Setup is truth.
+    style = str(m.get("StyleSheet") or "").strip()
+    if style:
+        try:
+            names = [str(x) for x in list(plot_config.GetPlotStyleTableNames())]
+        except Exception:
+            names = []
+        resolved = ""
+        key = Path(style).name.casefold()
+        for candidate in names:
+            if Path(candidate).name.casefold() == key or candidate.casefold() == style.casefold():
+                resolved = candidate
+                break
+        if names and not resolved:
+            raise RuntimeError(
+                f"Page Setup '{name}' references plot style '{style}', but AutoCAD does not currently report it as available."
+            )
+        if resolved:
+            m["StyleSheet"] = resolved
+
+    return m
+
+def _cpc_capture_saved_layout(layout: Any, dwg: Path, doc: Any = None, settings: Optional[dict] = None, log: Optional[Callable[[str, str], None]] = None) -> Dict[str, Any]:
+    """Capture the MASTER layout's SAVED plot settings as an immutable profile.
+
+    This is the fallback when the drawing has no named Page Setup. These are
+    persistent layout properties, not the temporary <Previous plot> dialog state.
+    """
+    settings = settings or {}
+    layout_name = str(_cpc_com_get(layout, "Name", "") or "").strip()
+    m: Dict[str, Any] = {
+        "source_dwg": str(dwg),
+        "source_layout": layout_name,
+        "source_page_setup": "",
+        "profile_source": "Saved MASTER Layout plot settings (persistent layout properties)",
+    }
+    if not layout_name:
+        raise RuntimeError("Selected MASTER layout has no name.")
+
+    try:
+        force_call_retry(lambda: layout.RefreshPlotDeviceInfo(), retries=4, delay=0.4)
+    except Exception:
+        pass
+
+    attrs = [
+        "ConfigName", "CanonicalMediaName", "StyleSheet", "PlotType", "CenterPlot",
+        "UseStandardScale", "StandardScale", "PlotRotation", "PlotPaperUnits", "PaperUnits",
+        "PlotWithPlotStyles", "PlotWithLineweights", "ScaleLineweights", "PlotHidden",
+        "PlotViewportBorders", "PlotTransparency",
+    ]
+    for attr in attrs:
+        m[attr] = _cpc_com_get(layout, attr, None)
+
     m["WindowToPlot"] = _cpc_read_window(layout)
     m["PlotOrigin"] = _cpc_read_origin(layout)
     m["CustomScaleTuple"] = _cpc_read_custom_scale(layout)
+
+    if doc is not None:
+        try:
+            m["PSTYLEMODE"] = int(doc.GetVariable("PSTYLEMODE"))
+        except Exception:
+            m["PSTYLEMODE"] = None
+    else:
+        m["PSTYLEMODE"] = None
+
+    # Keep the layout's saved style only when AutoCAD currently reports it.
+    # A stale/deleted CTB/STB must not poison the captured profile.
+    style = str(m.get("StyleSheet") or "").strip()
+    if style:
+        try:
+            names = [str(x) for x in list(layout.GetPlotStyleTableNames())]
+        except Exception:
+            names = []
+        resolved = ""
+        key = Path(style).name.casefold()
+        for candidate in names:
+            if Path(candidate).name.casefold() == key or candidate.casefold() == style.casefold():
+                resolved = candidate
+                break
+        if names and not resolved:
+            if log:
+                log(
+                    f"Saved MASTER layout {dwg.name} / {layout_name} references stale plot style '{style}'. Ignoring that StyleSheet.",
+                    "warn",
+                )
+            m["StyleSheet"] = ""
+        elif resolved:
+            m["StyleSheet"] = resolved
+
     return m
 
 def _cpc_master_valid(m: Dict[str, Any]) -> Tuple[bool, str]:
     cfg = str(m.get("ConfigName") or "").strip()
     media = str(m.get("CanonicalMediaName") or "").strip()
-    if not cfg or cfg.lower() in {"none","<none>"}: return False, "no valid plotter"
-    if not media or media.lower() in {"none","<none>"}: return False, "no valid paper/media"
-    try: pt = int(m.get("PlotType"))
-    except Exception: pt = -1
+    if not cfg or cfg.lower() in {"none", "<none>"}:
+        return False, "no valid plotter"
+    if not media or media.lower() in {"none", "<none>"}:
+        return False, "no valid paper/media"
+    try:
+        pt = int(m.get("PlotType"))
+    except Exception:
+        pt = -1
     if pt == CPC_AC_PLOT_TYPE_WINDOW and not m.get("WindowToPlot"):
         return False, "Window plot has no usable window coordinates"
     return True, ""
 
-def _cpc_find_master(app: Any, settings: dict, log: Callable[[str,str],None]) -> Dict[str,Any]:
-    files = [Path(x) for x in settings.get("_batch_files", []) if Path(x).suffix.lower()==".dwg"]
+
+def _cpc_find_master(app: Any, settings: dict, log: Callable[[str, str], None]) -> Dict[str, Any]:
+    files = [Path(x) for x in settings.get("_batch_files", []) if Path(x).suffix.lower() == ".dwg"]
     if not files:
         cur = settings.get("_current_dwg_file")
-        if cur: files=[Path(cur)]
+        if cur:
+            files = [Path(cur)]
+
     mode = str(settings.get("cpc_master_mode") or "Auto Select")
-    manual_dwg = str(settings.get("cpc_master_dwg") or "")
-    manual_layout = str(settings.get("cpc_master_layout") or "")
+    manual_dwg = str(settings.get("cpc_master_dwg") or "").strip()
+    manual_layout = str(settings.get("cpc_master_layout") or "").strip()
+    requested_page_setup = str(settings.get("cpc_page_setup") or "").strip()
+    use_layout_saved = requested_page_setup in {"", "<Use Layout Saved Settings>", "<Layout Saved Settings>"}
+
     candidates = files
     if mode == "Manual Select":
         candidates = [f for f in files if f.stem == manual_dwg]
-        if not candidates: raise RuntimeError(f"Selected MASTER DWG not found: {manual_dwg}")
-        if not manual_layout: raise RuntimeError("Manual Select requires a MASTER Layout.")
+        if not candidates:
+            raise RuntimeError(f"Selected MASTER DWG not found: {manual_dwg}")
+        if not manual_layout:
+            raise RuntimeError("Manual Select requires a MASTER Layout. Click Load layouts and choose one.")
+
+    settings["_autocad_app_for_plot_styles"] = app
+
+    # Auto Select preference requested by the user:
+    # choose the first paper-space layout whose saved plotter is exactly
+    # "DWG To PDF.pc3".  This preference is based ONLY on ConfigName; media,
+    # CTB/STB, scale and other plot properties are not used for ranking.
+    # If several layouts match, use the lowest AutoCAD TabOrder.
+    if mode == "Auto Select":
+        preferred_plotter = "DWG To PDF.pc3"
+        for dwg in candidates:
+            doc = None
+            try:
+                log(f"Scanning preferred MASTER layout by plotter: {dwg.name}", "info")
+                doc = force_call_retry(lambda: app.Documents.Open(str(dwg), True), retries=12, delay=0.5)
+                force_wait_autocad(app, 0.8)
+
+                preferred = []
+                for layout_name, layout in _iter_com_layouts(doc, include_model=False, include_paperspace=True):
+                    try:
+                        config_name = str(layout.ConfigName or "").strip()
+                    except Exception:
+                        config_name = ""
+                    if config_name.casefold() != preferred_plotter.casefold():
+                        continue
+                    try:
+                        tab_order = int(layout.TabOrder)
+                    except Exception:
+                        tab_order = 10**9
+                    preferred.append((tab_order, layout_name, layout))
+
+                preferred.sort(key=lambda item: (item[0], item[1].casefold()))
+                for _, layout_name, layout in preferred:
+                    try:
+                        m = _cpc_capture_saved_layout(layout, dwg, doc, settings, log)
+                        ok, reason = _cpc_master_valid(m)
+                        if not ok:
+                            log(f"Skipping preferred saved layout {dwg.name} / {layout_name}: {reason}", "warn")
+                            continue
+                        style = str(m.get("StyleSheet") or "").strip()
+                        if style:
+                            m["StyleSheet"] = _ensure_plot_style_available(style, settings, log)
+                        log(
+                            "CAD Plot Center preferred MASTER layout captured by plotter: "
+                            f"{dwg.name} / {layout_name} | plotter={m.get('ConfigName')} | "
+                            f"paper={m.get('CanonicalMediaName')} | PlotType={m.get('PlotType')} | "
+                            f"CTB/STB={m.get('StyleSheet') or '<none>'} | window={m.get('WindowToPlot')}",
+                            "ok",
+                        )
+                        return m
+                    except Exception as exc:
+                        log(f"Skipping preferred saved layout {dwg.name} / {layout_name}: {exc}", "warn")
+            except Exception as exc:
+                log(f"Preferred MASTER scan warning on {dwg.name}: {exc}", "warn")
+            finally:
+                if doc is not None:
+                    try:
+                        doc.Close(False)
+                    except Exception:
+                        pass
+                    force_wait_autocad(app, 0.4)
+
+        log(
+            "No paper-space layout using DWG To PDF.pc3 was found; continuing with the existing Auto Select fallback.",
+            "warn",
+        )
+
     for dwg in candidates:
-        doc=None
+        doc = None
         try:
-            log(f"Scanning MASTER candidates: {dwg.name}", "info")
+            log(f"Scanning MASTER plot sources: {dwg.name}", "info")
             doc = force_call_retry(lambda: app.Documents.Open(str(dwg), True), retries=12, delay=0.5)
-            force_wait_autocad(app, 1.0)
+            force_wait_autocad(app, 0.8)
+
+            # Read named Page Setups first. They are the preferred persistent source.
+            page_configs = []
+            try:
+                pcs = doc.PlotConfigurations
+                for i in range(int(pcs.Count)):
+                    try:
+                        pc = pcs.Item(i)
+                        nm = str(pc.Name or "").strip()
+                        if nm:
+                            page_configs.append((nm, pc))
+                    except Exception:
+                        pass
+            except Exception as exc:
+                log(f"Could not enumerate named Page Setups in {dwg.name}: {exc}", "warn")
+
+            if mode == "Manual Select" and not use_layout_saved:
+                matches = [(nm, pc) for nm, pc in page_configs if nm == requested_page_setup]
+                if matches:
+                    for setup_name, pc in matches:
+                        m = _cpc_capture_master(pc, dwg, doc, settings, log, source_layout=manual_layout)
+                        ok, reason = _cpc_master_valid(m)
+                        if not ok:
+                            log(f"Skipping Page Setup {dwg.name} / {setup_name}: {reason}", "warn")
+                            continue
+                        style = str(m.get("StyleSheet") or "").strip()
+                        if style:
+                            m["StyleSheet"] = _ensure_plot_style_available(style, settings, log)
+                        log(
+                            "CAD Plot Center Page Setup captured: "
+                            f"{dwg.name} / {setup_name} | plotter={m.get('ConfigName')} | "
+                            f"paper={m.get('CanonicalMediaName')} | PlotType={m.get('PlotType')} | "
+                            f"CTB/STB={m.get('StyleSheet') or '<none>'} | window={m.get('WindowToPlot')}",
+                            "ok",
+                        )
+                        return m
+                else:
+                    log(
+                        f"Named Page Setup '{requested_page_setup}' was not found in {dwg.name}; falling back to saved MASTER layout settings.",
+                        "warn",
+                    )
+
+            elif mode == "Auto Select":
+                for setup_name, pc in page_configs:
+                    try:
+                        m = _cpc_capture_master(pc, dwg, doc, settings, log, source_layout="")
+                        ok, reason = _cpc_master_valid(m)
+                        if not ok:
+                            log(f"Skipping Page Setup {dwg.name} / {setup_name}: {reason}", "warn")
+                            continue
+                        style = str(m.get("StyleSheet") or "").strip()
+                        if style:
+                            m["StyleSheet"] = _ensure_plot_style_available(style, settings, log)
+                        log(
+                            "CAD Plot Center Page Setup captured: "
+                            f"{dwg.name} / {setup_name} | plotter={m.get('ConfigName')} | "
+                            f"paper={m.get('CanonicalMediaName')} | PlotType={m.get('PlotType')} | "
+                            f"CTB/STB={m.get('StyleSheet') or '<none>'} | window={m.get('WindowToPlot')}",
+                            "ok",
+                        )
+                        return m
+                    except Exception as exc:
+                        log(f"Skipping Page Setup {dwg.name} / {setup_name}: {exc}", "warn")
+
+            # No usable named Page Setup: use the MASTER layout's own SAVED settings.
             layouts = _iter_com_layouts(doc, include_model=False, include_paperspace=True)
-            for lname, layout in layouts:
-                if mode == "Manual Select" and lname != manual_layout: continue
-                force_call_retry(lambda l=layout: setattr(doc,"ActiveLayout",l), retries=10, delay=0.4)
-                force_wait_autocad(app,0.4)
-                m=_cpc_capture_master(layout,dwg)
-                ok,reason=_cpc_master_valid(m)
-                if ok:
-                    log(f"CAD Plot Center MASTER locked: {dwg.name} / {lname} | plotter={m.get('ConfigName')} | paper={m.get('CanonicalMediaName')} | PlotType={m.get('PlotType')} | CTB/STB={m.get('StyleSheet') or '<none>'} | window={m.get('WindowToPlot')}","ok")
+            if mode == "Manual Select":
+                layouts = [(nm, lay) for nm, lay in layouts if nm == manual_layout]
+                if not layouts:
+                    raise RuntimeError(f"MASTER layout '{manual_layout}' was not found in {dwg.name}.")
+
+            for layout_name, layout in layouts:
+                try:
+                    m = _cpc_capture_saved_layout(layout, dwg, doc, settings, log)
+                    ok, reason = _cpc_master_valid(m)
+                    if not ok:
+                        log(f"Skipping saved layout {dwg.name} / {layout_name}: {reason}", "warn")
+                        continue
+                    style = str(m.get("StyleSheet") or "").strip()
+                    if style:
+                        m["StyleSheet"] = _ensure_plot_style_available(style, settings, log)
+                    log(
+                        "CAD Plot Center saved MASTER layout captured: "
+                        f"{dwg.name} / {layout_name} | plotter={m.get('ConfigName')} | "
+                        f"paper={m.get('CanonicalMediaName')} | PlotType={m.get('PlotType')} | "
+                        f"CTB/STB={m.get('StyleSheet') or '<none>'} | window={m.get('WindowToPlot')}",
+                        "ok",
+                    )
                     return m
-                if mode == "Manual Select": raise RuntimeError(f"Selected MASTER {dwg.name} / {lname} is invalid: {reason}")
-                log(f"Rejected MASTER candidate {lname}: {reason}","muted")
+                except Exception as exc:
+                    log(f"Skipping saved layout {dwg.name} / {layout_name}: {exc}", "warn")
+
+        except Exception:
+            if mode == "Manual Select":
+                raise
         finally:
             if doc is not None:
-                try: doc.Close(False)
-                except Exception: pass
-                force_wait_autocad(app,0.5)
-    raise RuntimeError("No valid CAD Plot Center MASTER layout found.")
+                try:
+                    doc.Close(False)
+                except Exception:
+                    pass
+                force_wait_autocad(app, 0.4)
 
-def _cpc_set_attr(layout: Any, attr: str, value: Any, critical: bool=False) -> None:
+    if mode == "Auto Select":
+        raise RuntimeError("No valid named Page Setup or saved paper-space layout plot settings found in the DWG batch.")
+    raise RuntimeError("Selected MASTER Page Setup/layout settings could not be captured.")
+
+def _cpc_set_attr(layout: Any, attr: str, value: Any, critical: bool = False) -> None:
     try:
-        force_call_retry(lambda: setattr(layout,attr,value), retries=8, delay=0.4)
+        force_call_retry(lambda: setattr(layout, attr, value), retries=8, delay=0.4)
     except Exception as exc:
-        if critical: raise RuntimeError(f"Could not apply MASTER {attr}: {exc}") from exc
+        if critical:
+            raise RuntimeError(f"Could not apply extracted setting {attr}: {exc}") from exc
 
-def _cpc_apply_master(layout: Any, master: Dict[str,Any], log: Callable[[str,str],None]) -> None:
-    cfg=str(master.get("ConfigName") or "").strip()
-    if not cfg: raise RuntimeError("MASTER plotter is empty")
-    _cpc_set_attr(layout,"ConfigName",cfg,True)
-    force_call_retry(lambda: layout.RefreshPlotDeviceInfo(), retries=6, delay=0.5)
-    media=str(master.get("CanonicalMediaName") or "").strip()
-    if media: _cpc_set_attr(layout,"CanonicalMediaName",media,True)
-    win=master.get("WindowToPlot")
-    if win:
-        p1,p2=_cpc_point2d(win[0]),_cpc_point2d(win[1])
-        try: force_call_retry(lambda: layout.SetWindowToPlot(p1,p2), retries=8, delay=0.4)
-        except Exception as exc: raise RuntimeError(f"Could not apply MASTER WindowToPlot: {exc}") from exc
-    for attr in ["StyleSheet","PlotWithPlotStyles","PlotWithLineweights","CenterPlot","PlotRotation","PlotPaperUnits","PaperUnits","ScaleLineweights","PlotHidden","PlotViewportBorders","PlotTransparency"]:
-        if attr in master and master[attr] is not None:
-            if attr=="StyleSheet" and not str(master[attr]).strip(): continue
-            _cpc_set_attr(layout,attr,master[attr],critical=(attr=="StyleSheet"))
-    if master.get("UseStandardScale") is not None: _cpc_set_attr(layout,"UseStandardScale",master["UseStandardScale"])
-    if bool(master.get("UseStandardScale")):
-        if master.get("StandardScale") is not None: _cpc_set_attr(layout,"StandardScale",master["StandardScale"])
+
+def _cpc_resolve_plot_style(layout: Any, requested: str) -> str:
+    """Resolve a CTB/STB against names AutoCAD reports for this target layout."""
+    requested = str(requested or "").strip()
+    if not requested:
+        return ""
+    try:
+        names = [str(x) for x in list(layout.GetPlotStyleTableNames())]
+    except Exception:
+        names = []
+    req = requested.casefold()
+    req_base = Path(requested).name.casefold()
+    for name in names:
+        if name.casefold() == req or Path(name).name.casefold() == req_base:
+            return name
+    return Path(requested).name
+
+
+def _cpc_apply_extracted_settings(
+    layout: Any,
+    extracted: Dict[str, Any],
+    settings: dict,
+    log: Callable[[str, str], None],
+    doc: Any = None,
+) -> None:
+    """Apply stored MASTER values like Custom Method applies its fixed settings.
+
+    Every target is configured from an immutable Python dictionary.  Media and
+    plot-style names are re-resolved against the target AutoCAD session instead
+    of blindly copying COM property values from another layout/document.
+    """
+    plotter = str(extracted.get("ConfigName") or "").strip()
+    if not plotter:
+        raise RuntimeError("Extracted MASTER plotter is empty.")
+
+    try:
+        layout.ConfigName = plotter
+    except Exception as exc:
+        raise RuntimeError(f"CAD Plot Center invalid extracted plotter '{plotter}': {exc}") from exc
+    force_call_retry(lambda: layout.RefreshPlotDeviceInfo(), retries=5, delay=0.6)
+
+    requested_media = str(extracted.get("CanonicalMediaName") or "").strip()
+    media = _match_autocad_media(layout, requested_media)
+    try:
+        valid_media = [str(x) for x in list(layout.GetCanonicalMediaNames())]
+    except Exception:
+        valid_media = []
+    if valid_media and media not in valid_media:
+        sample = ", ".join(valid_media[:8])
+        raise RuntimeError(
+            f"CAD Plot Center extracted paper/media '{requested_media}' is not valid for '{plotter}'. "
+            f"AutoCAD media examples: {sample}"
+        )
+    try:
+        layout.CanonicalMediaName = media
+        log(f"  Extracted paper/media matched: {requested_media} -> {media}", "muted")
+    except Exception as exc:
+        raise RuntimeError(f"Could not apply extracted paper/media '{media}': {exc}") from exc
+
+    # Apply plot geometry deliberately, rather than copying a page setup object.
+    plot_type = extracted.get("PlotType")
+    if plot_type is not None:
+        _cpc_set_attr(layout, "PlotType", plot_type, critical=True)
+
+    win = extracted.get("WindowToPlot")
+    if win and int(plot_type if plot_type is not None else -1) == CPC_AC_PLOT_TYPE_WINDOW:
+        p1, p2 = _cpc_point2d(win[0]), _cpc_point2d(win[1])
+        try:
+            force_call_retry(lambda: layout.SetWindowToPlot(p1, p2), retries=8, delay=0.4)
+        except Exception as exc:
+            raise RuntimeError(f"Could not apply extracted WindowToPlot: {exc}") from exc
+
+    for attr in [
+        "CenterPlot", "PlotRotation", "PlotPaperUnits", "PaperUnits",
+        "ScaleLineweights", "PlotHidden", "PlotViewportBorders", "PlotTransparency",
+        "PlotWithLineweights",
+    ]:
+        if attr in extracted and extracted[attr] is not None:
+            _cpc_set_attr(layout, attr, extracted[attr], critical=False)
+
+    if extracted.get("UseStandardScale") is not None:
+        _cpc_set_attr(layout, "UseStandardScale", extracted["UseStandardScale"], critical=False)
+    if bool(extracted.get("UseStandardScale")):
+        if extracted.get("StandardScale") is not None:
+            _cpc_set_attr(layout, "StandardScale", extracted["StandardScale"], critical=False)
     else:
-        pair=master.get("CustomScaleTuple")
-        if pair: force_call_retry(lambda: layout.SetCustomScale(float(pair[0]),float(pair[1])),retries=8,delay=0.4)
-    origin=master.get("PlotOrigin")
-    if origin is not None:
-        try: force_call_retry(lambda: setattr(layout,"PlotOrigin",_cpc_point2d(origin)),retries=8,delay=0.4)
-        except Exception as exc: log(f"MASTER PlotOrigin warning: {exc}","warn")
-    if master.get("PlotType") is not None: _cpc_set_attr(layout,"PlotType",master["PlotType"],True)
+        pair = extracted.get("CustomScaleTuple")
+        if pair:
+            force_call_retry(
+                lambda: layout.SetCustomScale(float(pair[0]), float(pair[1])),
+                retries=8,
+                delay=0.4,
+            )
+
+    origin = extracted.get("PlotOrigin")
+    if origin is not None and not bool(extracted.get("CenterPlot")):
+        try:
+            force_call_retry(
+                lambda: setattr(layout, "PlotOrigin", _cpc_point2d(origin)),
+                retries=8,
+                delay=0.4,
+            )
+        except Exception as exc:
+            log(f"  Extracted PlotOrigin warning: {exc}", "warn")
+
+    requested_style = str(extracted.get("StyleSheet") or "").strip()
+    if requested_style:
+        settings["_autocad_app_for_plot_styles"] = settings.get("_autocad_app_for_plot_styles")
+        requested_style = _ensure_plot_style_available(requested_style, settings, log)
+        try:
+            force_call_retry(lambda: layout.RefreshPlotDeviceInfo(), retries=3, delay=0.4)
+        except Exception:
+            pass
+        style = _cpc_resolve_plot_style(layout, requested_style)
+
+        # A CTB MASTER cannot be assigned to an STB target (and vice versa).
+        if doc is not None:
+            try:
+                target_mode = int(doc.GetVariable("PSTYLEMODE"))
+            except Exception:
+                target_mode = None
+            source_mode = extracted.get("PSTYLEMODE")
+            if source_mode is not None and target_mode is not None and int(source_mode) != int(target_mode):
+                src_name = "CTB" if int(source_mode) == 1 else "STB"
+                dst_name = "CTB" if int(target_mode) == 1 else "STB"
+                raise RuntimeError(
+                    f"Plot-style mode mismatch: MASTER is {src_name} but target DWG is {dst_name}. "
+                    "AutoCAD cannot apply that MASTER plot style without converting the drawing's plot-style mode."
+                )
+        try:
+            layout.StyleSheet = style
+            if extracted.get("PlotWithPlotStyles") is not None:
+                layout.PlotWithPlotStyles = bool(extracted.get("PlotWithPlotStyles"))
+            else:
+                layout.PlotWithPlotStyles = True
+            log(f"  Extracted CTB/STB active: {style}", "muted")
+        except Exception as exc:
+            # One refresh/re-resolve retry, mirroring the resilient Custom engine.
+            try:
+                force_call_retry(lambda: layout.RefreshPlotDeviceInfo(), retries=3, delay=0.5)
+                style = _cpc_resolve_plot_style(layout, requested_style)
+                layout.StyleSheet = style
+                layout.PlotWithPlotStyles = bool(extracted.get("PlotWithPlotStyles", True))
+                log(f"  Extracted CTB/STB active after refresh: {style}", "muted")
+            except Exception as exc2:
+                raise RuntimeError(
+                    f"Could not apply extracted CTB/STB '{requested_style}'. "
+                    f"AutoCAD rejected it after refresh. Details: {exc2}"
+                ) from exc2
+    elif extracted.get("PlotWithPlotStyles") is not None:
+        _cpc_set_attr(layout, "PlotWithPlotStyles", extracted["PlotWithPlotStyles"], critical=False)
+
+    # Snapshot what AutoCAD actually reports after application. This is kept in
+    # settings so the UI can show the effective values, not only the requested
+    # MASTER values.
+    applied: Dict[str, Any] = {
+        "source_dwg": extracted.get("source_dwg"),
+        "source_layout": extracted.get("source_layout"),
+        "target_layout": str(_cpc_com_get(layout, "Name", "")),
+    }
+    for attr in [
+        "ConfigName", "CanonicalMediaName", "StyleSheet", "PlotWithPlotStyles",
+        "PlotWithLineweights", "PlotType", "UseStandardScale", "StandardScale",
+        "CenterPlot", "PlotRotation", "PlotPaperUnits", "PaperUnits",
+        "ScaleLineweights", "PlotHidden", "PlotViewportBorders", "PlotTransparency",
+    ]:
+        applied[attr] = _cpc_com_get(layout, attr, None)
+    applied["WindowToPlot"] = _cpc_read_window(layout)
+    applied["PlotOrigin"] = _cpc_read_origin(layout)
+    applied["CustomScaleTuple"] = _cpc_read_custom_scale(layout)
+    if doc is not None:
+        try:
+            applied["PSTYLEMODE"] = int(doc.GetVariable("PSTYLEMODE"))
+        except Exception:
+            applied["PSTYLEMODE"] = None
+    settings["_cpc_last_applied_settings"] = applied
+
+
+def _cpc_apply_master(layout: Any, master: Dict[str, Any], log: Callable[[str, str], None]) -> None:
+    """Backward-compatible wrapper; new plotting uses _cpc_apply_extracted_settings."""
+    dummy_settings: dict = {}
+    _cpc_apply_extracted_settings(layout, master, dummy_settings, log, None)
 
 def _cpc_valid_pdf(path: Path) -> bool:
     try:
@@ -18440,7 +18892,7 @@ def _cpc_wait_pdf(path: Path, timeout: float=25.0) -> bool:
         time.sleep(0.4)
     return _cpc_valid_pdf(path)
 
-def _cpc_plot_layout(app: Any, doc: Any, layout: Any, master: Dict[str,Any], pdf_path: Path, log: Callable[[str,str],None]) -> bool:
+def _cpc_plot_layout(app: Any, doc: Any, layout: Any, master: Dict[str,Any], pdf_path: Path, log: Callable[[str,str],None], settings: dict) -> bool:
     name=str(layout.Name)
     log(f"CAD Plot Center layout: {name} -> {pdf_path.name}","info")
     force_call_retry(lambda: setattr(doc,"ActiveLayout",layout),retries=10,delay=0.5)
@@ -18448,8 +18900,8 @@ def _cpc_plot_layout(app: Any, doc: Any, layout: Any, master: Dict[str,Any], pdf
     except Exception: pass
     force_wait_autocad(app,0.8)
     for attempt in range(1,4):
-        log(f"  Applying locked MASTER (attempt {attempt}/3)...","muted")
-        _cpc_apply_master(layout,master,log)
+        log(f"  Applying captured Page Setup settings (attempt {attempt}/3)...","muted")
+        _cpc_apply_extracted_settings(layout, master, settings, log, doc)
         force_wait_autocad(app,0.8)
         try: doc.Regen(1)
         except Exception: pass
@@ -18463,7 +18915,7 @@ def _cpc_plot_layout(app: Any, doc: Any, layout: Any, master: Dict[str,Any], pdf
             ok=False; log(f"  PlotToFile warning: {exc}","warn")
         if ok and _cpc_wait_pdf(pdf_path):
             log(f"  Created {pdf_path.name}","ok"); return True
-        log(f"  Plot attempt {attempt} failed; reapplying MASTER.","warn")
+        log(f"  Plot attempt {attempt} failed; reapplying captured Page Setup settings.","warn")
         time.sleep(1.0)
     return False
 
@@ -18471,7 +18923,7 @@ def convert_dwg_to_pdf_with_autocad(
     dwg_file: Path, out_dir: Path, settings: dict,
     log: Callable[[str,str],None], progress_layout: Callable[[int,int],None],
 ) -> List[Path]:
-    """CAD Plot Center Method: Force operational engine + one locked MASTER setup."""
+    """CAD Plot Center Method: Force engine driven by one captured Page Setup or saved MASTER layout profile."""
     created: List[Path]=[]; temp_files: List[Path]=[]
     merge_layouts=bool(settings.get("merge_layouts",True)); skip_existing=bool(settings.get("skip_existing",False))
     include_model=bool(settings.get("include_model",False)); include_paperspace=bool(settings.get("include_paperspace",True))
@@ -18484,7 +18936,7 @@ def convert_dwg_to_pdf_with_autocad(
         settings["_current_dwg_file"]=str(dwg_file)
         if settings.get("_cpc_force_master") is None:
             settings["_cpc_force_master"]=_cpc_find_master(app,settings,log)
-            log("CAD Plot Center MASTER is immutable for this batch. Target saved page setups are ignored.","ok")
+            log("CAD Plot Center MASTER plot settings captured once for this batch. Targets are plotted from that persistent stored profile.","ok")
         master=settings["_cpc_force_master"]
         log(f"CAD Plot Center opening: {dwg_file.name}","info")
         doc=force_call_retry(lambda: app.Documents.Open(str(dwg_file),False),retries=12,delay=0.5)
@@ -18495,9 +18947,10 @@ def convert_dwg_to_pdf_with_autocad(
         layouts=_iter_com_layouts(doc,include_model=include_model,include_paperspace=include_paperspace)
         if not layouts: return []
         log("CAD Plot Center layouts: "+", ".join(n for n,_ in layouts),"muted")
+        failed_layouts: List[Tuple[str, Any, Path]] = []
         for idx,(layout_name,layout) in enumerate(layouts,1):
             # Fast drawing-number read: use this layout's own WindowToPlot before
-            # the locked MASTER is applied by _cpc_plot_layout().
+            # the captured MASTER/Page Setup profile is applied by _cpc_plot_layout().
             _cache_open_layout_drawing_number(settings,dwg_file,layout_name,layout,log)
             safe=safe_layout_name(layout_name)
             if merge_layouts:
@@ -18505,12 +18958,58 @@ def convert_dwg_to_pdf_with_autocad(
                 pdf_path=_pdf_output_path(settings,tmp,dwg_file,layout_name,f"{dwg_file.stem}__{safe}.pdf")
             else:
                 pdf_path=_pdf_output_path(settings,out_dir,dwg_file,layout_name,f"{dwg_file.stem}__{safe}.pdf")
-            if not merge_layouts and skip_existing and pdf_path.exists(): created.append(pdf_path); progress_layout(idx,len(layouts)); continue
-            if _cpc_plot_layout(app,doc,layout,master,pdf_path,log):
+            if not merge_layouts and skip_existing and pdf_path.exists():
+                created.append(pdf_path); progress_layout(idx,len(layouts)); continue
+            if _cpc_plot_layout(app,doc,layout,master,pdf_path,log,settings):
                 (temp_files if merge_layouts else created).append(pdf_path)
             else:
-                log(f"CAD Plot Center failed layout: {layout_name}","error")
+                # Do not declare the layout permanently failed yet. Keep it for
+                # one or more dedicated recovery passes after the first batch.
+                failed_layouts.append((layout_name,layout,pdf_path))
+                log(f"CAD Plot Center initial plot failed: {layout_name}; queued for retry.","warn")
             progress_layout(idx,len(layouts))
+
+        # Dedicated failed-only recovery passes. _cpc_plot_layout already performs
+        # its own three apply/PlotToFile attempts, so these passes also recover
+        # from AutoCAD state/busy glitches that survive the first layout visit.
+        for retry_pass in range(1, CPC_FAILED_LAYOUT_RETRY_PASSES + 1):
+            if not failed_layouts:
+                break
+            log(
+                f"CAD Plot Center retry pass {retry_pass}/{CPC_FAILED_LAYOUT_RETRY_PASSES}: "
+                f"retrying {len(failed_layouts)} failed layout(s) only.",
+                "warn",
+            )
+            force_wait_autocad(app, 1.5)
+            try:
+                doc.Regen(1)
+            except Exception:
+                pass
+            still_failed: List[Tuple[str, Any, Path]] = []
+            for layout_name, layout, pdf_path in failed_layouts:
+                log(f"  Retrying failed layout: {layout_name}", "info")
+                try:
+                    if _cpc_plot_layout(app,doc,layout,master,pdf_path,log,settings):
+                        destination = temp_files if merge_layouts else created
+                        if pdf_path not in destination:
+                            destination.append(pdf_path)
+                        log(f"  Retry recovered layout: {layout_name}", "ok")
+                    else:
+                        still_failed.append((layout_name,layout,pdf_path))
+                        log(f"  Retry pass {retry_pass} still failed: {layout_name}", "warn")
+                except Exception as exc:
+                    still_failed.append((layout_name,layout,pdf_path))
+                    log(f"  Retry pass {retry_pass} error for {layout_name}: {exc}", "warn")
+                force_wait_autocad(app, 0.8)
+            failed_layouts = still_failed
+
+        if failed_layouts:
+            log(
+                "CAD Plot Center final failed layout(s) after retry passes: "
+                + ", ".join(name for name,_,_ in failed_layouts),
+                "error",
+            )
+
         if merge_layouts:
             if len(temp_files)!=len(layouts):
                 log(f"CAD Plot Center merge cancelled: expected {len(layouts)} layouts, produced {len(temp_files)}.","error")
@@ -18989,6 +19488,30 @@ def _layout_sep_wait(app: Any, timeout: float = 120.0) -> None:
                 pass
         time.sleep(0.2)
 
+def _layout_sep_wait_fast(app: Any, timeout: float = 12.0) -> None:
+    """Short quiescent wait for read-only layout inspection.
+
+    Plot/open/close operations keep using the conservative _layout_sep_wait().
+    This helper is intentionally used only after switching an already-open
+    document to another paper-space layout, where the old 0.35 s settle delay
+    on every layout made Opera title reads unnecessarily slow.
+    """
+    end = time.time() + max(0.5, float(timeout))
+    while time.time() < end:
+        try:
+            if app.GetAcadState().IsQuiescent:
+                time.sleep(0.08)
+                return
+        except Exception:
+            pass
+        if pythoncom is not None:
+            try:
+                pythoncom.PumpWaitingMessages()
+            except Exception:
+                pass
+        time.sleep(0.08)
+
+
 def _layout_sep_get_app() -> Any:
     if sys.platform != "win32" or win32com is None:
         raise RuntimeError("Layout Separator requires Windows, AutoCAD, and pywin32.")
@@ -19037,6 +19560,7 @@ TITLEBLOCK_DRAWNO_EXPANDED_UR = (1175.0, 50.0)
 TITLEBLOCK_DRAWNO_BOTTOM_RIGHT_LL = (930.0, -10.0)
 TITLEBLOCK_DRAWNO_BOTTOM_RIGHT_UR = (1195.0, 90.0)
 DRAWING_NO_RE = re.compile(r"(?<![A-Z0-9])([A-Z0-9]+(?:-[A-Z0-9]+){4,})(?![A-Z0-9])", re.IGNORECASE)
+EXCLUDED_DRAWING_NO = "BV-BSW-105-0000-ECM-SOA-DDE-ST-A00-0100100"
 
 
 # Expected title-block/frame size in paper-space units (A0, mm).
@@ -19056,6 +19580,330 @@ TITLEBLOCK_FRAMELESS_DRAWNO_UR = (1135.0, 20.0)
 TITLEBLOCK_FRAMELESS_APPEND_LL = (1135.0, 0.0)
 TITLEBLOCK_FRAMELESS_APPEND_UR = (1165.0, 30.0)
 
+
+# EVL is code-owned like Opera: it never depends on an imported JSON preset.
+EVL_READER_PRESET = {
+    "preset_name": "EVL",
+    "type": "built_in",  # Protected like Opera; generic coordinate reader handles scanning.
+    "drawing_no_box": [1030.0, 9.0, 1180.0, 24.0],
+    "append_box": [1149.0, 25.0, 1179.0, 40.0],
+    "drawing_title_box": [1030.0, 54.0, 1180.0, 71.0],
+}
+
+
+def _evl_preset_exchange_definition() -> Dict[str, Any]:
+    """Portable, read-only description of the hard-coded EVL reader.
+
+    Like Opera, EVL cannot be replaced by imported JSON or saved custom
+    presets. The internal scanner still uses the generic external-box reader.
+    """
+    return {**EVL_READER_PRESET, "type": "built_in"}
+
+
+def _reader_preset_names(external_presets: Dict[str, Dict[str, Any]]) -> List[str]:
+    return ["Opera", "EVL"] + sorted(
+        (p.get("preset_name", "") for p in external_presets.values()),
+        key=str.casefold,
+    )
+
+
+def _restore_dwg_reader_preset(saved_name: Any, external_presets: Dict[str, Dict[str, Any]]) -> str:
+    """Restore last chosen DWG reader; fall back if a user preset was deleted.
+
+    Match case-insensitively, preserving the spelling shown by the selector.
+    Opera and EVL are always available built-in presets.
+    """
+    saved = str(saved_name or "").strip().casefold()
+    for name in _reader_preset_names(external_presets):
+        if str(name).casefold() == saved:
+            return str(name)
+    return "Opera"
+
+
+def _evl_append(text: Any) -> str:
+    """Safe, editable PDF/CAD suffix; blank means no suffix."""
+    raw = str(text or "").strip().strip("-_. ")
+    if raw and not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", raw):
+        raise ValueError("EVL append must contain only letters, numbers, hyphens, or underscores (max 24).")
+    return raw
+
+
+def _evl_stem(drawing_no: str, append: str, output: str = "PDF") -> str:
+    """EVL ONLY: drawing_no-PDF[00] or drawing_no-CAD[00].
+
+    The [value] comes from the same title-block append box, but PDF and CAD
+    maintain independent editable append values.  Do not use this formatter
+    for Opera or external presets.  Empty append leaves the base number alone.
+    """
+    number = str(drawing_no or "").strip()
+    suffix = _evl_append(append)
+    if not number or not suffix:
+        return number
+    label = str(output).upper()
+    if label not in {"PDF", "CAD"}:
+        raise ValueError("EVL filename output must be PDF or CAD.")
+    # Avoid a doubled tag or the old '-00-PDF[00]' naming when source text or
+    # previously generated metadata already includes a trailing append.
+    already_tagged = re.search(r"-(?:PDF|CAD)\[[A-Za-z0-9_-]{1,24}\]$", number, re.IGNORECASE)
+    if already_tagged:
+        number = number[:already_tagged.start()]
+    elif number.endswith("-" + suffix):
+        number = number[:-(len(suffix) + 1)]
+    return f"{number}-{label}[{suffix}]"
+
+
+def _evl_upgrade_legacy_stem(name: str, drawing_no: str, append: str, output: str) -> str:
+    """Upgrade only EVL's former automatically generated '-00' names.
+
+    A manually entered different filename is preserved.  This also lets
+    existing rename JSON and saved per-layout names pick up the new format
+    after users reopen the Rename Manager or Layout Separator.
+    """
+    current = str(name or "").strip()
+    old_auto_name = _tb_pdf_stem_from_info({"drawing_no": drawing_no, "append_value": append})
+    if current and old_auto_name and current.casefold() == old_auto_name.casefold():
+        return _evl_stem(drawing_no, append, output)
+    return current
+
+
+def _exchange_path_key(filename: Any) -> str:
+    """Normalize a DWG source path for exact JSON import matching."""
+    raw = str(filename or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(Path(raw).expanduser().resolve()).replace("\\", "/").casefold()
+    except Exception:
+        return raw.replace("\\", "/").casefold()
+
+
+def _evl_tagged_append(filename: Any, output: str) -> Optional[str]:
+    """Get EVL's optional PDF[xx] / CAD[xx] value from the actual filename.
+
+    A custom EVL PDF filename can carry PDF[01] while the corresponding CAD
+    filename has CAD[02]. JSON exchange preserves those independent values in
+    the two filename fields without adding separate append metadata fields.
+    """
+    label = str(output).upper()
+    if label not in {"PDF", "CAD"}:
+        return None
+    name = str(filename or "").strip()
+    ext = ".pdf" if label == "PDF" else ".dwg"
+    if name.casefold().endswith(ext):
+        name = name[:-len(ext)]
+    match = re.search(r"-" + label + r"\[([A-Za-z0-9_-]{1,24})\]$", name, re.IGNORECASE)
+    return _evl_append(match.group(1)) if match else None
+
+
+def _exchange_used_reader_presets(
+    records: List[Dict[str, Any]], external_presets: Dict[str, Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Export only presets referenced by these records, never user overrides for built-ins."""
+    used = {str(row.get("reader_preset") or "").strip().casefold() for row in records}
+    definitions: List[Dict[str, Any]] = []
+    if "opera" in used:
+        definitions.append(_opera_preset_exchange_definition())
+    if "evl" in used:
+        definitions.append(_evl_preset_exchange_definition())
+    for name in sorted(used - {"", "opera", "evl"}):
+        preset = external_presets.get(name)
+        normalized = _normalize_external_reader_preset(preset)
+        if normalized:
+            definitions.append(normalized)
+    return definitions
+
+
+def _exchange_export_name_warnings(records: List[Dict[str, Any]]) -> List[str]:
+    """Flag only genuine export hazards; never silently replace user filenames."""
+    issues: List[str] = []
+    seen_pdf: Dict[str, str] = {}
+    seen_cad: Dict[str, str] = {}
+    for row in records:
+        origin = f"{row.get('drawing') or '?'} / {row.get('layout') or '?'}"
+        for field, seen, extension in (
+            ("pdf_file_name", seen_pdf, ".pdf"),
+            ("cad_file_name", seen_cad, ".dwg"),
+        ):
+            if field not in row:
+                continue
+            name = str(row.get(field) or "").strip()
+            if not name:
+                issues.append(f"{origin}: missing {field}.")
+                continue
+            if any(c in name for c in '<>:"/\\|?*'):
+                issues.append(f"{origin}: invalid Windows filename character in {field}.")
+            if name.casefold().endswith(extension):
+                name = name[:-len(extension)]
+            if name.rstrip(" .") != name or name.casefold() in {"con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3"}:
+                issues.append(f"{origin}: {field} may be invalid on Windows.")
+            name_key = name.casefold()
+            if name_key in seen:
+                issues.append(f"Duplicate {field}: {origin} and {seen[name_key]} both use '{name}'.")
+            else:
+                seen[name_key] = origin
+        if str(row.get("reader_preset") or "").casefold() == "evl" and not str(row.get("drawing_no") or ""):
+            issues.append(f"{origin}: EVL drawing number was not detected.")
+    return issues
+
+
+def _evl_is_cache(info: Any) -> bool:
+    return isinstance(info, dict) and str(info.get("reader_preset") or "").casefold() == "evl"
+
+
+def _reader_preset_store_path() -> Path:
+    """Persistent store for user/imported DWG-reader presets only.
+
+    Drawing records are intentionally never written here. Opera and EVL are
+    code-owned and therefore excluded from this store.
+    """
+    base = Path(os.environ.get("APPDATA") or Path.home()) / "CAD Plot Center"
+    return base / "dwg_reader_presets.json"
+
+
+def _reader_box4(value: Any) -> Optional[List[float]]:
+    """Normalize [x0,y0,x1,y1] reader coordinates or return None."""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        return [float(value[0]), float(value[1]), float(value[2]), float(value[3])]
+    except Exception:
+        return None
+
+
+def _normalize_external_reader_preset(preset: Any) -> Optional[Dict[str, Any]]:
+    """Validate external presets without allowing overrides of Opera or EVL."""
+    if not isinstance(preset, dict):
+        return None
+    name = str(preset.get("preset_name", preset.get("name", "")) or "").strip()
+    if not name or name.casefold() in {"opera", "evl"}:
+        return None
+    draw_box = _reader_box4(preset.get("drawing_no_box"))
+    if draw_box is None:
+        return None
+    out: Dict[str, Any] = {
+        "preset_name": name,
+        # Opera and EVL are code-owned. All user presets are external.
+        "type": "external",
+        "drawing_no_box": draw_box,
+    }
+    for key in (
+        "append_box", "drawing_title_box",
+        "fallback_drawing_no_box", "fallback_append_box",
+        "fallback_drawing_title_box",
+    ):
+        box = _reader_box4(preset.get(key))
+        if box is not None:
+            out[key] = box
+    excluded = preset.get("excluded_drawing_numbers")
+    if isinstance(excluded, list):
+        out["excluded_drawing_numbers"] = [str(x).strip() for x in excluded if str(x).strip()]
+    return out
+
+
+def _load_external_reader_presets() -> Dict[str, Dict[str, Any]]:
+    """Load persistent external presets keyed case-insensitively by preset name."""
+    path = _reader_preset_store_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    raw = data.get("presets", []) if isinstance(data, dict) else []
+    result: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            normalized = _normalize_external_reader_preset(item)
+            if normalized:
+                result[normalized["preset_name"].casefold()] = normalized
+    return result
+
+
+def _save_external_reader_presets(presets: Dict[str, Dict[str, Any]]) -> Path:
+    """Persist external preset definitions only; never persist drawing records."""
+    path = _reader_preset_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(
+        (p for source in presets.values() if (p := _normalize_external_reader_preset(source))),
+        key=lambda x: str(x.get("preset_name", "")).casefold(),
+    )
+    payload = {
+        "format": "CAD Plot Center DWG Reader Presets",
+        "version": 1,
+        "presets": ordered,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def _opera_preset_exchange_definition() -> dict:
+    """Return a portable copy of the protected built-in Opera DWG reader preset.
+
+    This dictionary is for JSON interchange only. CAD Plot Center continues to use
+    the hard-coded constants/functions above as the source of truth. Imported JSON
+    is never allowed to overwrite the built-in Opera preset.
+    """
+    return {
+        "preset_name": "Opera",
+        "type": "built_in",
+        "drawing_no_box": [
+            TITLEBLOCK_DRAWNO_LL[0], TITLEBLOCK_DRAWNO_LL[1],
+            TITLEBLOCK_DRAWNO_UR[0], TITLEBLOCK_DRAWNO_UR[1],
+        ],
+        "append_box": [
+            TITLEBLOCK_APPEND_LL[0], TITLEBLOCK_APPEND_LL[1],
+            TITLEBLOCK_APPEND_UR[0], TITLEBLOCK_APPEND_UR[1],
+        ],
+        "drawing_title_box": [
+            TITLEBLOCK_EXPORT_TEXT_LL[0], TITLEBLOCK_EXPORT_TEXT_LL[1],
+            TITLEBLOCK_EXPORT_TEXT_UR[0], TITLEBLOCK_EXPORT_TEXT_UR[1],
+        ],
+        "fallback_drawing_no_box": [
+            TITLEBLOCK_FRAMELESS_DRAWNO_LL[0], TITLEBLOCK_FRAMELESS_DRAWNO_LL[1],
+            TITLEBLOCK_FRAMELESS_DRAWNO_UR[0], TITLEBLOCK_FRAMELESS_DRAWNO_UR[1],
+        ],
+        "fallback_append_box": [
+            TITLEBLOCK_FRAMELESS_APPEND_LL[0], TITLEBLOCK_FRAMELESS_APPEND_LL[1],
+            TITLEBLOCK_FRAMELESS_APPEND_UR[0], TITLEBLOCK_FRAMELESS_APPEND_UR[1],
+        ],
+        "fallback_drawing_title_box": [
+            TITLEBLOCK_FRAMELESS_EXPORT_TEXT_LL[0], TITLEBLOCK_FRAMELESS_EXPORT_TEXT_LL[1],
+            TITLEBLOCK_FRAMELESS_EXPORT_TEXT_UR[0], TITLEBLOCK_FRAMELESS_EXPORT_TEXT_UR[1],
+        ],
+        "excluded_drawing_numbers": [EXCLUDED_DRAWING_NO],
+        "notes": "Portable description only; CAD Plot Center's Opera reader remains hard-coded and protected.",
+    }
+
+def _tb_snapshot_layout_entities(layout: Any) -> List[Any]:
+    """Materialize paper-space COM entity proxies once for one layout scan.
+
+    Re-enumerating layout.Block for every small title-cell test causes many
+    cross-process COM round-trips.  Keeping the proxies in a Python list lets
+    Drawing No., Append, Drawing Title and fallbacks reuse one enumeration.
+    """
+    entities: List[Any] = []
+    try:
+        block = layout.Block
+        try:
+            count = int(block.Count)
+        except Exception:
+            count = -1
+        if count >= 0:
+            for i in range(count):
+                try:
+                    entities.append(block.Item(i))
+                except Exception:
+                    pass
+        else:
+            entities.extend(list(block))
+    except Exception:
+        try:
+            entities.extend(list(layout.Block))
+        except Exception:
+            pass
+    return entities
+
+
 def _tb_bbox_xy(entity: Any) -> Optional[Tuple[float, float, float, float]]:
     try:
         lo, hi = entity.GetBoundingBox()
@@ -19073,7 +19921,7 @@ def _tb_size_matches_a0(width: float, height: float) -> bool:
             return True
     return False
 
-def _tb_find_frame_origins(layout: Any) -> List[Tuple[float, float, str]]:
+def _tb_find_frame_origins(layout: Any, entities: Optional[List[Any]] = None) -> List[Tuple[float, float, str]]:
     """Find likely A0 title-block/frame lower-left origins in this paper-space layout.
 
     Only block references and polyline-like objects are inspected for speed.
@@ -19081,7 +19929,7 @@ def _tb_find_frame_origins(layout: Any) -> List[Tuple[float, float, str]]:
     """
     found: List[Tuple[float, float, str]] = []
     try:
-        for ent in layout.Block:
+        for ent in (entities if entities is not None else layout.Block):
             obj_name = str(getattr(ent, "ObjectName", ""))
             if obj_name not in {"AcDbBlockReference", "AcDbPolyline", "AcDb2dPolyline", "AcDb3dPolyline"}:
                 continue
@@ -19121,7 +19969,7 @@ def _tb_size_matches_frameless(width: float, height: float) -> bool:
     return False
 
 
-def _tb_find_frameless_origins(layout: Any) -> List[Tuple[float, float, str]]:
+def _tb_find_frameless_origins(layout: Any, entities_snapshot: Optional[List[Any]] = None) -> List[Tuple[float, float, str]]:
     """LAST-OPTION detector for a title block whose OUTER 12-unit border was removed.
 
     The inner frame remains.  Its expected visible extents are approximately
@@ -19141,7 +19989,7 @@ def _tb_find_frameless_origins(layout: Any) -> List[Tuple[float, float, str]]:
         "AcDb2dPolyline", "AcDb3dPolyline"
     }
     try:
-        for ent in layout.Block:
+        for ent in (entities_snapshot if entities_snapshot is not None else layout.Block):
             obj_name = str(getattr(ent, "ObjectName", ""))
             if obj_name not in allowed:
                 continue
@@ -19420,7 +20268,17 @@ def _tb_extract_drawing_number(text: Any) -> str:
     matches = DRAWING_NO_RE.findall(raw)
     if not matches:
         return ""
-    # Prefer the most structured/longest code in the box.
+
+    # This fixed model-file reference can appear in/near the title block above
+    # the real drawing-number cell.  It must never be accepted as the sheet
+    # drawing number.  Keep the exclusion exact so other valid codes remain
+    # unaffected.
+    excluded = EXCLUDED_DRAWING_NO.upper()
+    matches = [m for m in matches if m.strip().upper() != excluded]
+    if not matches:
+        return ""
+
+    # Prefer the most structured/longest remaining code in the box.
     return max(matches, key=lambda x: (x.count("-"), len(x)))
 
 
@@ -19639,11 +20497,12 @@ def _tb_collect_drawing_number_candidates(
     box_ur: Tuple[float, float],
     score_text: int,
     score_attr: int,
+    entities: Optional[List[Any]] = None,
 ) -> Tuple[List[Tuple[int, str, str]], List[str]]:
     """Scan only entities intersecting one small paper-space region."""
     candidates: List[Tuple[int, str, str]] = []
     seen: List[str] = []
-    for ent in layout.Block:
+    for ent in (entities if entities is not None else layout.Block):
         obj_name = str(getattr(ent, "ObjectName", ""))
         if obj_name in {"AcDbText", "AcDbMText"}:
             if not _tb_entity_intersects_world_box(ent, box_ll, box_ur):
@@ -19734,10 +20593,11 @@ def _tb_collect_append_candidates(
     layout: Any,
     box_ll: Tuple[float, float],
     box_ur: Tuple[float, float],
+    entities: Optional[List[Any]] = None,
 ) -> List[Tuple[int, str, str]]:
     """Read the dedicated two-digit append/suffix field from one small region."""
     candidates: List[Tuple[int, str, str]] = []
-    for ent in layout.Block:
+    for ent in (entities if entities is not None else layout.Block):
         obj_name = str(getattr(ent, "ObjectName", ""))
         if obj_name in {"AcDbText", "AcDbMText"}:
             if not _tb_entity_intersects_world_box(ent, box_ll, box_ur):
@@ -19773,6 +20633,7 @@ def _tb_collect_export_text_candidates(
     layout: Any,
     box_ll: Tuple[float, float],
     box_ur: Tuple[float, float],
+    entities: Optional[List[Any]] = None,
 ) -> List[Tuple[int, str, str]]:
     """Collect general title text from the dedicated export-only cell.
 
@@ -19781,7 +20642,7 @@ def _tb_collect_export_text_candidates(
     are merely the drawing number or the two-digit append value.
     """
     candidates: List[Tuple[int, str, str]] = []
-    for ent in layout.Block:
+    for ent in (entities if entities is not None else layout.Block):
         obj_name = str(getattr(ent, "ObjectName", ""))
         if obj_name in {"AcDbText", "AcDbMText"}:
             # Export text is intentionally strict: use the entity bounding-box
@@ -19832,14 +20693,14 @@ def _tb_collect_export_text_candidates(
     return candidates
 
 
-def _tb_read_export_text_from_origin(layout: Any, origin: Tuple[float, float]) -> Tuple[str, str]:
+def _tb_read_export_text_from_origin(layout: Any, origin: Tuple[float, float], entities: Optional[List[Any]] = None) -> Tuple[str, str]:
     """Read export-only title text using exact box, then a small expanded fallback."""
     for pass_name, local_ll, local_ur in (
         ("exact", TITLEBLOCK_EXPORT_TEXT_LL, TITLEBLOCK_EXPORT_TEXT_UR),
         ("expanded fallback", TITLEBLOCK_EXPORT_TEXT_EXPANDED_LL, TITLEBLOCK_EXPORT_TEXT_EXPANDED_UR),
     ):
         box_ll, box_ur = _tb_world_box_from_origin(origin, local_ll, local_ur)
-        candidates = _tb_collect_export_text_candidates(layout, box_ll, box_ur)
+        candidates = _tb_collect_export_text_candidates(layout, box_ll, box_ur, entities)
         if candidates:
             _score, value, source = candidates[0]
             return value, f"{source}; {pass_name}"
@@ -19852,6 +20713,7 @@ def _tb_read_export_text_above_paired_mtext(
     append_bbox: Tuple[float, float, float, float],
     draw_anchor: Optional[Tuple[float, float]] = None,
     append_anchor: Optional[Tuple[float, float]] = None,
+    entities: Optional[List[Any]] = None,
 ) -> Tuple[str, str]:
     """LAST fallback Drawing Title reader using the exact fallback title cell.
 
@@ -19875,7 +20737,7 @@ def _tb_read_export_text_above_paired_mtext(
 
     ranked = []
     try:
-        for ent in layout.Block:
+        for ent in (entities if entities is not None else layout.Block):
             obj_name = str(getattr(ent, "ObjectName", ""))
             if obj_name not in {"AcDbMText", "AcDbText"}:
                 continue
@@ -19925,7 +20787,7 @@ def _tb_read_export_text_above_paired_mtext(
     return "", ""
 
 
-def _tb_find_paired_mtext_last_option(layout: Any) -> Optional[Dict[str, str]]:
+def _tb_find_paired_mtext_last_option(layout: Any, entities: Optional[List[Any]] = None) -> Optional[Dict[str, str]]:
     """LAST OPTION: identify the title field by spatial pairing, not by frame origin.
 
     The intended drawing number is an MText value matching DRAWING_NO_RE and its
@@ -19936,7 +20798,7 @@ def _tb_find_paired_mtext_last_option(layout: Any) -> Optional[Dict[str, str]]:
     draw_items = []
     append_items = []
     try:
-        for ent in layout.Block:
+        for ent in (entities if entities is not None else layout.Block):
             if str(getattr(ent, "ObjectName", "")) != "AcDbMText":
                 continue
             raw = _tb_entity_text(ent)
@@ -20001,7 +20863,7 @@ def _tb_find_paired_mtext_last_option(layout: Any) -> Optional[Dict[str, str]]:
     if best:
         export_text, export_source = _tb_read_export_text_above_paired_mtext(
             layout, best["_draw_bbox"], best["_append_bbox"],
-            best.get("_draw_anchor"), best.get("_append_anchor")
+            best.get("_draw_anchor"), best.get("_append_anchor"), entities
         )
         best["export_text"] = export_text
         best["export_text_source"] = export_source
@@ -20031,19 +20893,22 @@ def _tb_scan_open_layout_drawing_number(
         ("bottom-right", TITLEBLOCK_DRAWNO_BOTTOM_RIGHT_LL, TITLEBLOCK_DRAWNO_BOTTOM_RIGHT_UR, 500, 600),
     ]
 
+    # One COM enumeration per layout. All title-cell tests and fallbacks reuse
+    # this same entity snapshot instead of repeatedly walking layout.Block.
+    entities = _tb_snapshot_layout_entities(layout)
+
     origins: List[Tuple[float, float, str]] = []
     win_origin = _tb_valid_plot_window_origin(layout)
     if win_origin is not None:
         origins.append((win_origin[0], win_origin[1], "WindowToPlot LL"))
 
-    for x, y, source in _tb_find_frame_origins(layout):
+    for x, y, source in _tb_find_frame_origins(layout, entities):
         if any(abs(x-ox) <= 2.0 and abs(y-oy) <= 2.0 for ox, oy, _ in origins):
             continue
         origins.append((x, y, source))
 
-    # Do not fail immediately when the normal A0 frame is missing. A second
-    # frameless-title-block pass can infer an origin using the known 12-unit offset.
-    frameless_origins = _tb_find_frameless_origins(layout)
+    # Do not pre-scan frameless geometry here. The active last-option reader is
+    # paired-MText based, so the old frameless-origin scan was unused overhead.
 
     all_seen: List[str] = []
     try:
@@ -20052,7 +20917,7 @@ def _tb_scan_open_layout_drawing_number(
             for pass_name, local_ll, local_ur, text_score, attr_score in passes:
                 box_ll, box_ur = _tb_world_box_from_origin(origin, local_ll, local_ur)
                 candidates, seen = _tb_collect_drawing_number_candidates(
-                    layout, box_ll, box_ur, text_score, attr_score
+                    layout, box_ll, box_ur, text_score, attr_score, entities
                 )
                 all_seen.extend(seen)
                 if not candidates:
@@ -20064,10 +20929,10 @@ def _tb_scan_open_layout_drawing_number(
                 append_ll, append_ur = _tb_world_box_from_origin(
                     origin, TITLEBLOCK_APPEND_LL, TITLEBLOCK_APPEND_UR
                 )
-                append_candidates = _tb_collect_append_candidates(layout, append_ll, append_ur)
+                append_candidates = _tb_collect_append_candidates(layout, append_ll, append_ur, entities)
                 append_value = append_candidates[0][1] if append_candidates else ""
                 append_source = append_candidates[0][2] if append_candidates else ""
-                export_text, export_text_source = _tb_read_export_text_from_origin(layout, origin)
+                export_text, export_text_source = _tb_read_export_text_from_origin(layout, origin, entities)
                 info = {
                     "drawing_no": number,
                     "append_value": append_value,
@@ -20096,7 +20961,7 @@ def _tb_scan_open_layout_drawing_number(
     # FINAL fallback only: do not guess a frame origin. Instead identify the
     # intended title field by the unique spatial relationship between a valid
     # drawing-number MText and its adjacent two-digit append/revision MText.
-    paired = _tb_find_paired_mtext_last_option(layout)
+    paired = _tb_find_paired_mtext_last_option(layout, entities)
     if paired:
         if log:
             log(
@@ -20143,6 +21008,155 @@ def _cache_open_layout_drawing_number(
         cache.pop(key, None)
     return info
 
+def _tb_scan_open_layout_external_preset(
+    layout: Any,
+    dwg_path: Path,
+    layout_name: str,
+    preset: Dict[str, Any],
+    log: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, str]:
+    """Generic coordinate-box reader for imported external presets.
+
+    External presets deliberately use the same efficient origin strategy as the
+    normal reader (WindowToPlot LL, then detected sheet-frame LL), but they do
+    not replace or modify the protected built-in Opera logic.
+    """
+    draw_box = _reader_box4(preset.get("drawing_no_box"))
+    if draw_box is None:
+        return {"drawing_no": "", "source": "invalid external preset", "score": "0"}
+    append_box = _reader_box4(preset.get("append_box"))
+    title_box = _reader_box4(preset.get("drawing_title_box"))
+    fallback_draw = _reader_box4(preset.get("fallback_drawing_no_box"))
+    fallback_append = _reader_box4(preset.get("fallback_append_box"))
+    fallback_title = _reader_box4(preset.get("fallback_drawing_title_box"))
+    excluded = {str(x).strip().upper() for x in preset.get("excluded_drawing_numbers", []) if str(x).strip()}
+
+    entities = _tb_snapshot_layout_entities(layout)
+    origins: List[Tuple[float, float, str]] = []
+    win_origin = _tb_valid_plot_window_origin(layout)
+    if win_origin is not None:
+        origins.append((win_origin[0], win_origin[1], "WindowToPlot LL"))
+    for x, y, source in _tb_find_frame_origins(layout, entities):
+        if not any(abs(x-ox) <= 2.0 and abs(y-oy) <= 2.0 for ox, oy, _ in origins):
+            origins.append((x, y, source))
+
+    passes = [("exact", draw_box, append_box, title_box)]
+    if fallback_draw is not None:
+        passes.append(("fallback", fallback_draw, fallback_append, fallback_title))
+
+    for ox, oy, origin_source in origins:
+        origin = (ox, oy)
+        for pass_name, dbox, abox, tbox in passes:
+            dll, dur = (dbox[0], dbox[1]), (dbox[2], dbox[3])
+            box_ll, box_ur = _tb_world_box_from_origin(origin, dll, dur)
+            candidates, _seen = _tb_collect_drawing_number_candidates(
+                layout, box_ll, box_ur, 700, 800, entities
+            )
+            candidates = [c for c in candidates if str(c[1]).strip().upper() not in excluded]
+            if not candidates:
+                continue
+            candidates.sort(key=lambda x: (x[0], x[1].count("-"), len(x[1])), reverse=True)
+            score, number, source = candidates[0]
+
+            append_value = ""
+            append_source = ""
+            if abox is not None:
+                all_, aur = (abox[0], abox[1]), (abox[2], abox[3])
+                append_ll, append_ur = _tb_world_box_from_origin(origin, all_, aur)
+                ac = _tb_collect_append_candidates(layout, append_ll, append_ur, entities)
+                if ac:
+                    append_value, append_source = ac[0][1], ac[0][2]
+
+            drawing_title = ""
+            title_source = ""
+            if tbox is not None:
+                tll, tur = (tbox[0], tbox[1]), (tbox[2], tbox[3])
+                title_ll, title_ur = _tb_world_box_from_origin(origin, tll, tur)
+                tc = _tb_collect_export_text_candidates(layout, title_ll, title_ur, entities)
+                if tc:
+                    drawing_title, title_source = tc[0][1], tc[0][2]
+
+            info = {
+                "drawing_no": number,
+                "append_value": append_value,
+                "export_text": _tb_clean_export_mtext(drawing_title),
+                "export_text_source": title_source,
+                "pdf_stem": (
+                    _evl_stem(number, append_value, "PDF")
+                    if str(preset.get("preset_name") or "").casefold() == "evl"
+                    else (f"{number}-{append_value}" if append_value else number)
+                ),
+                "source": f"{source}; external preset {preset.get('preset_name','')}; {origin_source}; {pass_name}",
+                "append_source": append_source,
+                "block": origin_source,
+                "score": str(score),
+            }
+            if log:
+                log(
+                    f"Read DWG Data [{preset.get('preset_name','External')}]: {Path(dwg_path).name} / {layout_name}: "
+                    f"{info['pdf_stem']}",
+                    "ok",
+                )
+            return info
+
+    if log:
+        log(
+            f"Read DWG Data [{preset.get('preset_name','External')}]: no match for "
+            f"{Path(dwg_path).name} / {layout_name}",
+            "muted",
+        )
+    return {"drawing_no": "", "source": "", "block": "", "score": "0"}
+
+
+def read_dwg_with_external_preset(
+    dwg_path: Path,
+    layout_names: Optional[Iterable[str]],
+    preset: Dict[str, Any],
+    log: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """Read requested layouts using one imported/persistent external preset."""
+    if pythoncom is None or win32com is None:
+        raise RuntimeError("pywin32 is required to read drawing data directly from AutoCAD.")
+    try:
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
+    app = _layout_sep_get_app()
+    doc = None
+    wanted = {str(x).casefold() for x in layout_names} if layout_names else None
+    results: Dict[str, Dict[str, str]] = {}
+    try:
+        doc = app.Documents.Open(str(dwg_path), True)
+        _layout_sep_wait(app)
+        for i in range(doc.Layouts.Count):
+            layout = doc.Layouts.Item(i)
+            layout_name = str(layout.Name)
+            if layout_name.casefold() == "model":
+                continue
+            if wanted is not None and layout_name.casefold() not in wanted:
+                continue
+            try:
+                doc.ActiveLayout = layout
+                doc.SetVariable("CTAB", layout_name)
+            except Exception:
+                pass
+            _layout_sep_wait_fast(app)
+            results[layout_name] = _tb_scan_open_layout_external_preset(
+                layout, dwg_path, layout_name, preset, log
+            )
+        return results
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(False)
+            except Exception:
+                pass
+        try:
+            _layout_sep_wait(app, 30)
+        except Exception:
+            pass
+
+
 def read_dwg_titleblock_drawing_numbers(
     dwg_path: Path,
     layout_names: Optional[Iterable[str]] = None,
@@ -20174,7 +21188,7 @@ def read_dwg_titleblock_drawing_numbers(
                 doc.SetVariable("CTAB", layout_name)
             except Exception:
                 pass
-            _layout_sep_wait(app)
+            _layout_sep_wait_fast(app)
             results[layout_name] = _tb_scan_open_layout_drawing_number(
                 layout, dwg_path, layout_name, log
             )
@@ -20216,65 +21230,342 @@ def inspect_dwg_layouts(dwg_path: Path) -> List[str]:
                 pass
         _layout_sep_wait(app, 30)
 
+def _layout_sep_delete_generated_bak(output_dwg: Path, log: Callable[[str, str], None]) -> None:
+    """Delete only the .bak belonging to this generated separator DWG.
+
+    AutoCAD commonly creates <output-stem>.bak beside a saved DWG.  Layout
+    Separator owns this generated output, so its matching backup can be removed
+    safely without touching unrelated .bak files in the destination folder.
+    """
+    bak_path = output_dwg.with_suffix(".bak")
+    try:
+        if bak_path.exists():
+            bak_path.unlink()
+            log(f"Layout Separator removed backup: {bak_path.name}", "muted")
+    except Exception as exc:
+        log(f"Layout Separator could not remove backup {bak_path.name}: {exc}", "warn")
+
+
+def _layout_sep_close_stale_output_doc(app: Any, output_dwg: Path, log: Callable[[str, str], None]) -> None:
+    """Close any still-open AutoCAD document for the separator output path.
+
+    A failed COM attempt can leave the copied DWG open/locked even when the local
+    Python variable was released.  Fresh retries must remove that stale document
+    before the next source copy is made.
+    """
+    wanted = str(output_dwg.resolve()).casefold()
+    try:
+        docs = app.Documents
+        for i in range(int(docs.Count) - 1, -1, -1):
+            try:
+                candidate = docs.Item(i)
+                full = str(getattr(candidate, "FullName", "") or "").strip()
+                if full and str(Path(full).resolve()).casefold() == wanted:
+                    try:
+                        candidate.Close(False)
+                        log(f"Layout Separator recovery closed stale output document: {output_dwg.name}", "muted")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def create_separated_layout_file(
     source_dwg: Path, layout_name: str, output_dwg: Path,
     overwrite: bool, log: Callable[[str, str], None],
 ) -> Path:
-    app = _layout_sep_get_app()
+    """Create one-layout DWG with five *fresh-document* attempts.
+
+    Attempt 1 is normal.  After any failure, attempts 2-5 reacquire AutoCAD,
+    close a stale output document if one survived, delete/re-copy the source DWG,
+    reopen the new copy, and reactivate the requested layout.  This avoids simply
+    repeating an operation against the same bad COM/document state.
+    """
     last_error: Optional[Exception] = None
+    output_dwg.parent.mkdir(parents=True, exist_ok=True)
+
+    # Respect overwrite=False before entering retries.  Once a retry begins, an
+    # output created by our own failed attempt is safe to replace.
+    existed_before = output_dwg.exists()
+    if existed_before and not overwrite:
+        raise FileExistsError(f"Output exists: {output_dwg.name}")
+
     for attempt in range(1, LAYOUT_SEPARATOR_RETRIES + 1):
         doc = None
+        app = None
         try:
-            output_dwg.parent.mkdir(parents=True, exist_ok=True)
+            # Reacquire the Automation object on every attempt.  This also gives
+            # pywin32 a fresh proxy if the previous COM object became unhealthy.
+            app = _layout_sep_get_app()
+            if attempt > 1:
+                log(
+                    f"Layout Separator fresh-document retry {attempt}/{LAYOUT_SEPARATOR_RETRIES}: "
+                    f"{source_dwg.name} / {layout_name}",
+                    "info",
+                )
+
+            _layout_sep_close_stale_output_doc(app, output_dwg, log)
+            try:
+                _layout_sep_wait(app, 30)
+            except Exception:
+                pass
+
             if output_dwg.exists():
-                if not overwrite:
-                    raise FileExistsError(f"Output exists: {output_dwg.name}")
+                # It is either an overwrite target or a partial file created by an
+                # earlier attempt in this call.
                 output_dwg.unlink()
+
+            # Every attempt starts from a brand-new byte-for-byte source copy.
             shutil.copy2(source_dwg, output_dwg)
-            time.sleep(0.6)
+            time.sleep(0.8 if attempt == 1 else 1.2)
+
             doc = app.Documents.Open(str(output_dwg), False)
             _layout_sep_wait(app)
+
             target = None
             for i in range(doc.Layouts.Count):
                 lay = doc.Layouts.Item(i)
-                if str(lay.Name).lower() == layout_name.lower():
+                if str(lay.Name).casefold() == layout_name.casefold():
                     target = lay
                     break
             if target is None:
                 raise RuntimeError(f"Layout not found: {layout_name}")
+
             doc.ActiveLayout = target
             try:
                 doc.SetVariable("CTAB", layout_name)
             except Exception:
                 pass
-            delete_names = []
+            _layout_sep_wait(app, 30)
+
+            # Snapshot names first; deleting while enumerating Layouts can make COM
+            # indices jump and is a common source of intermittent separator skips.
+            delete_names: List[str] = []
             for i in range(doc.Layouts.Count):
                 lay = doc.Layouts.Item(i)
                 nm = str(lay.Name)
-                if nm.lower() not in {"model", layout_name.lower()}:
+                if nm.casefold() not in {"model", layout_name.casefold()}:
                     delete_names.append(nm)
+
             for nm in delete_names:
+                victim = None
                 for i in range(doc.Layouts.Count):
                     lay = doc.Layouts.Item(i)
-                    if str(lay.Name).lower() == nm.lower():
-                        lay.Delete()
+                    if str(lay.Name).casefold() == nm.casefold():
+                        victim = lay
                         break
+                if victim is not None:
+                    victim.Delete()
+                    # Give AutoCAD a brief chance to finish the collection update.
+                    _layout_sep_wait_fast(app, 5)
+
+            # Verify the intended terminal state before saving.
+            remaining = []
+            for i in range(doc.Layouts.Count):
+                nm = str(doc.Layouts.Item(i).Name)
+                if nm.casefold() != "model":
+                    remaining.append(nm)
+            if len(remaining) != 1 or remaining[0].casefold() != layout_name.casefold():
+                raise RuntimeError(
+                    f"Separator verification failed; paper-space layouts remaining: {remaining}"
+                )
+
             doc.Save()
             _layout_sep_wait(app)
             doc.Close(True)
             doc = None
             _layout_sep_wait(app, 30)
+
+            # Confirm the DWG survived the save/close before declaring success.
+            if not output_dwg.exists() or output_dwg.stat().st_size <= 0:
+                raise RuntimeError("Separated DWG was not written successfully.")
+
+            # AutoCAD may leave <generated-name>.bak beside the separated DWG.
+            # Remove only this output's matching backup; unrelated backups remain.
+            _layout_sep_delete_generated_bak(output_dwg, log)
             return output_dwg
+
         except Exception as exc:
             last_error = exc
-            log(f"Layout Separator attempt {attempt}/{LAYOUT_SEPARATOR_RETRIES} failed for {layout_name}: {exc}", "warn")
+            log(
+                f"Layout Separator attempt {attempt}/{LAYOUT_SEPARATOR_RETRIES} failed "
+                f"for {source_dwg.name} / {layout_name}: {exc}",
+                "warn",
+            )
             if doc is not None:
                 try:
                     doc.Close(False)
                 except Exception:
                     pass
-            time.sleep(LAYOUT_SEPARATOR_RETRY_DELAY)
-    raise RuntimeError(f"Layout {layout_name} failed after {LAYOUT_SEPARATOR_RETRIES} attempts: {last_error}")
+                doc = None
+            if app is not None:
+                try:
+                    _layout_sep_wait(app, 30)
+                except Exception:
+                    pass
+            # A failed partial copy should never become the starting point for the
+            # next retry.  Deletion is attempted again at the next loop too.
+            try:
+                if output_dwg.exists():
+                    output_dwg.unlink()
+            except Exception:
+                pass
+            # Failed saves can also leave a matching AutoCAD backup behind.
+            _layout_sep_delete_generated_bak(output_dwg, log)
+            time.sleep(LAYOUT_SEPARATOR_RETRY_DELAY + (0.5 * max(0, attempt - 1)))
+
+    raise RuntimeError(
+        f"Layout {layout_name} failed after {LAYOUT_SEPARATOR_RETRIES} fresh-document attempts: {last_error}"
+    )
+
+
+
+def _layout_combiner_send_and_wait(doc: Any, app: Any, command: str, timeout: float = 120.0) -> None:
+    """Send one command to AutoCAD and wait until the target document is idle."""
+    doc.Activate()
+    doc.SendCommand(command)
+    time.sleep(0.25)
+    end = time.time() + max(5.0, float(timeout))
+    idle_hits = 0
+    while time.time() < end:
+        if pythoncom is not None:
+            try:
+                pythoncom.PumpWaitingMessages()
+            except Exception:
+                pass
+        try:
+            active = int(doc.GetVariable("CMDACTIVE"))
+        except Exception:
+            active = 1
+        try:
+            quiet = bool(app.GetAcadState().IsQuiescent)
+        except Exception:
+            quiet = False
+        if active == 0 and quiet:
+            idle_hits += 1
+            if idle_hits >= 2:
+                return
+        else:
+            idle_hits = 0
+        time.sleep(0.20)
+    raise TimeoutError("AutoCAD did not finish the layout import command in time.")
+
+
+def _layout_names_in_doc(doc: Any) -> List[str]:
+    rows = []
+    for i in range(doc.Layouts.Count):
+        lay = doc.Layouts.Item(i)
+        name = str(lay.Name)
+        if name.lower() == "model":
+            continue
+        try:
+            order = int(lay.TabOrder)
+        except Exception:
+            order = i
+        rows.append((order, name))
+    rows.sort(key=lambda x: x[0])
+    return [name for _order, name in rows]
+
+
+def combine_layouts_into_target_dwg(
+    target_dwg: Path,
+    source_dwgs: List[Path],
+    log: Callable[[str, str], None],
+) -> Dict[str, Any]:
+    """Import paper-space layouts from source DWGs into one chosen target DWG.
+
+    Uses AutoCAD's native -LAYOUT Template workflow so the imported layout keeps
+    its paperspace content, viewport(s), page setup / plot settings, and layout
+    properties. Model Space is not copied. The chosen target DWG is saved in
+    place after all successful imports.
+    """
+    app = _layout_sep_get_app()
+    doc = None
+    imported: List[Tuple[str, str]] = []
+    skipped: List[Tuple[str, str, str]] = []
+    failed: List[Tuple[str, str, str]] = []
+    try:
+        target_dwg = Path(target_dwg).resolve()
+        source_dwgs = [Path(x).resolve() for x in source_dwgs]
+        doc = app.Documents.Open(str(target_dwg), False)
+        _layout_sep_wait(app)
+        doc.Activate()
+
+        existing = {name.lower(): name for name in _layout_names_in_doc(doc)}
+        log(f"Layout Combiner target: {target_dwg.name}", "info")
+        log(f"Existing target layouts: {len(existing)}", "muted")
+
+        for src_index, source_dwg in enumerate(source_dwgs, 1):
+            if source_dwg == target_dwg:
+                log(f"Skipping target DWG from source list: {source_dwg.name}", "warn")
+                continue
+            try:
+                source_layouts = inspect_dwg_layouts(source_dwg)
+            except Exception as exc:
+                failed.append((source_dwg.name, "<inspect>", str(exc)))
+                log(f"Could not inspect source {source_dwg.name}: {exc}", "error")
+                continue
+
+            log(
+                f"Layout Combiner source {src_index}/{len(source_dwgs)}: {source_dwg.name} "
+                f"({len(source_layouts)} layout(s))",
+                "info",
+            )
+
+            for layout_name in source_layouts:
+                key = layout_name.lower()
+                if key in existing:
+                    skipped.append((source_dwg.name, layout_name, "layout name already exists in target"))
+                    log(
+                        f"  Skipped {layout_name}: target already has a layout with that name.",
+                        "warn",
+                    )
+                    continue
+
+                # AutoCAD native layout-template import. Underscores force English
+                # command/keyword names even on localized installations.
+                src_cmd = str(source_dwg).replace('"', '""')
+                lay_cmd = str(layout_name).replace('"', '""')
+                command = f'_.-LAYOUT\n_Template\n"{src_cmd}"\n"{lay_cmd}"\n'
+                try:
+                    log(f"  Importing layout: {layout_name}", "muted")
+                    _layout_combiner_send_and_wait(doc, app, command, timeout=120.0)
+                    # Refresh the layout collection and verify AutoCAD actually added it.
+                    now = {name.lower(): name for name in _layout_names_in_doc(doc)}
+                    if key not in now:
+                        raise RuntimeError("AutoCAD command completed but the layout was not added.")
+                    existing = now
+                    imported.append((source_dwg.name, layout_name))
+                    log(f"  Added layout: {layout_name}", "ok")
+                except Exception as exc:
+                    failed.append((source_dwg.name, layout_name, str(exc)))
+                    log(f"  Failed to add layout {layout_name}: {exc}", "error")
+
+        if imported:
+            doc.Save()
+            _layout_sep_wait(app)
+            log(f"Layout Combiner saved target DWG: {target_dwg.name}", "ok")
+        else:
+            log("Layout Combiner made no changes to the target DWG.", "warn")
+
+        return {
+            "target": str(target_dwg),
+            "imported": imported,
+            "skipped": skipped,
+            "failed": failed,
+        }
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(True if imported else False)
+            except Exception:
+                pass
+        try:
+            _layout_sep_wait(app, 30)
+        except Exception:
+            pass
 
 # -----------------------------------------------------------------------------
 # Main App
@@ -20303,9 +21594,17 @@ class App(tk.Tk):
         # Keyed by normalized DWG path + layout, so the PDF renamer does not need
         # to reopen AutoCAD for layouts that were already processed.
         self.drawing_number_cache: Dict[str, Dict[str, str]] = {}
+        # Persistent user/imported DWG-reader presets. Only preset definitions are
+        # retained across sessions; drawing records remain job/session data.
+        self.external_dwg_reader_presets: Dict[str, Dict[str, Any]] = _load_external_reader_presets()
         # Shared editable stems for the same source DWG + layout across PDF plotting
         # and Layout Separator. Merged PDFs are intentionally not stored here.
         self.shared_layout_name_map: Dict[str, str] = {}
+        # EVL uses independent PDF and CAD append values.  Never overwrite a
+        # CAD separator name just because the PDF rename is changed, or vice versa.
+        self.evl_pdf_append_map: Dict[str, str] = {}
+        self.evl_cad_append_map: Dict[str, str] = {}
+        self.evl_cad_name_map: Dict[str, str] = {}
 
         self._init_vars()
         self._load_prefs()
@@ -20357,6 +21656,9 @@ class App(tk.Tk):
         self.cpc_master_mode = tk.StringVar(value="Auto Select")
         self.cpc_master_dwg = tk.StringVar(value="")
         self.cpc_master_layout = tk.StringVar(value="")
+        self.cpc_page_setup = tk.StringVar(value="")
+        # PDF Rename Manager -> DWG Data: remember the last selected reader preset.
+        self.dwg_reader_last_preset = tk.StringVar(value="Opera")
         self.force_use_saved_setup = tk.BooleanVar(value=False)
         self.force_fallback = tk.BooleanVar(value=False)
         self.force_landscape = tk.BooleanVar(value=True)
@@ -20396,6 +21698,8 @@ class App(tk.Tk):
             "cpc_master_mode": self.cpc_master_mode,
             "cpc_master_dwg": self.cpc_master_dwg,
             "cpc_master_layout": self.cpc_master_layout,
+            "cpc_page_setup": self.cpc_page_setup,
+            "dwg_reader_last_preset": self.dwg_reader_last_preset,
             "force_use_saved_setup": self.force_use_saved_setup,
             "force_fallback": self.force_fallback,
             "force_landscape": self.force_landscape,
@@ -20465,6 +21769,18 @@ class App(tk.Tk):
                         darkcolor=COLORS["scrollbar_thumb"],
                         arrowcolor=COLORS["accent"], relief="flat")
         style.map("Dark.Vertical.TScrollbar",
+                  background=[("active", COLORS["scrollbar_thumb_active"]),
+                              ("pressed", COLORS["button_hover"])],
+                  arrowcolor=[("active", COLORS["text"])])
+        style.configure("Dark.Horizontal.TScrollbar",
+                        gripcount=0, width=14, arrowsize=14,
+                        background=COLORS["scrollbar_thumb"],
+                        troughcolor=COLORS["scrollbar_bg"],
+                        bordercolor=COLORS["stroke_soft"],
+                        lightcolor=COLORS["scrollbar_thumb"],
+                        darkcolor=COLORS["scrollbar_thumb"],
+                        arrowcolor=COLORS["accent"], relief="flat")
+        style.map("Dark.Horizontal.TScrollbar",
                   background=[("active", COLORS["scrollbar_thumb_active"]),
                               ("pressed", COLORS["button_hover"])],
                   arrowcolor=[("active", COLORS["text"])])
@@ -20732,7 +22048,7 @@ class App(tk.Tk):
         self.standard_method_panel = tk.Frame(setup.inner, bg=setup.inner["bg"])
         sublabel(
             self.standard_method_panel,
-            "CAD Plot Center Method uses the proven Force engine with one locked MASTER plot setup. Target layout saved setups are ignored.",
+            "CAD Plot Center Method prefers a named Page Setup from the MASTER DWG; if none exists it freezes the MASTER layout's saved plot settings, then applies them with the proven Force plot engine.",
             9, wraplength=520, justify="left",
         ).pack(anchor="w", pady=(0, 8))
 
@@ -20756,14 +22072,34 @@ class App(tk.Tk):
         sublabel(cpc_layout_row, "MASTER Layout").pack(side="left")
         self.cpc_master_layout_combo = make_combo(cpc_layout_row, self.cpc_master_layout, [], width=24)
         self.cpc_master_layout_combo.pack(side="left", padx=(10, 0))
+        ttk.Button(
+            cpc_layout_row,
+            text="View Applied Settings",
+            command=self._cpc_view_applied_settings,
+        ).pack(side="left", padx=(8, 0))
+
+        cpc_page_row = tk.Frame(self.standard_method_panel, bg=self.standard_method_panel["bg"])
+        cpc_page_row.pack(fill="x", pady=(0, 7))
+        sublabel(cpc_page_row, "Page Setup").pack(side="left")
+        self.cpc_page_setup_combo = make_combo(cpc_page_row, self.cpc_page_setup, [], width=28)
+        self.cpc_page_setup_combo.pack(side="left", padx=(10, 0))
 
         sublabel(
             self.standard_method_panel,
-            "Auto Select chooses the first valid configured paper-space layout. Manual Select uses exactly the DWG/layout chosen above. The MASTER plotter, paper, CTB/STB, window/plot area, origin, scale, rotation and plot flags are locked for the batch.",
+            "CAD Plot Center automatically refreshes the selected named Page Setup at plot start. If none exists (or <Use Layout Saved Settings> is selected), it reads the MASTER layout's own saved plot settings instead. View Applied Settings is optional.",
             8, wraplength=520, justify="left",
         ).pack(anchor="w", pady=(4, 0))
 
-        self.cpc_master_mode.trace_add("write", lambda *_: self._cpc_refresh_master_controls())
+        def _cpc_master_selection_changed(*_args):
+            # UI selection changed: any previously previewed MASTER is stale.
+            self._cpc_preview_master = None
+            self._cpc_preview_last_applied = None
+            self._cpc_refresh_master_controls()
+
+        self.cpc_master_mode.trace_add("write", _cpc_master_selection_changed)
+        self.cpc_master_dwg.trace_add("write", lambda *_: setattr(self, "_cpc_preview_master", None))
+        self.cpc_master_layout.trace_add("write", lambda *_: setattr(self, "_cpc_preview_master", None))
+        self.cpc_page_setup.trace_add("write", lambda *_: setattr(self, "_cpc_preview_master", None))
         self.after_idle(self._cpc_refresh_master_controls)
 
         self.force_method_panel = tk.Frame(setup.inner, bg=setup.inner["bg"])
@@ -20943,9 +22279,10 @@ class App(tk.Tk):
         ttk.Button(action, text="Scan Folder", command=self._scan_files).grid(row=0, column=2, padx=(8, 0))
         self.convert_btn = ttk.Button(action, text="Convert All", style="Accent.TButton", command=self._start_convert)
         self.convert_btn.grid(row=0, column=3, padx=(8, 0))
-        ttk.Button(action, text="Layout Separator", command=self._open_layout_separator).grid(row=0, column=4, padx=(8, 0))
-        ttk.Button(action, text="Clear Log", command=self._clear_log).grid(row=0, column=5, padx=(8, 0))
-        ttk.Button(action, text="Close", command=self._on_close).grid(row=0, column=6, padx=(8, 0))
+        ttk.Button(action, text="PDF Rename Manager", command=lambda: self._open_pdf_renamer(start_conversion=False)).grid(row=0, column=4, padx=(8, 0))
+        ttk.Button(action, text="Layout Manager", command=self._open_layout_manager).grid(row=0, column=5, padx=(8, 0))
+        ttk.Button(action, text="Clear Log", command=self._clear_log).grid(row=0, column=6, padx=(8, 0))
+        ttk.Button(action, text="Close", command=self._on_close).grid(row=0, column=7, padx=(8, 0))
 
         self.after(150, self._draw_preview)
 
@@ -20978,6 +22315,7 @@ class App(tk.Tk):
             "cpc_master_mode": self.cpc_master_mode.get(),
             "cpc_master_dwg": self.cpc_master_dwg.get(),
             "cpc_master_layout": self.cpc_master_layout.get(),
+            "cpc_page_setup": self.cpc_page_setup.get(),
             "force_use_saved_setup": self.force_use_saved_setup.get(),
             "force_fallback": self.force_fallback.get(),
             "force_landscape": self.force_landscape.get(),
@@ -21012,6 +22350,7 @@ class App(tk.Tk):
         try:
             self.cpc_master_dwg_combo.configure(state=state)
             self.cpc_master_layout_combo.configure(state=state)
+            self.cpc_page_setup_combo.configure(state=state)
         except Exception:
             pass
 
@@ -21056,10 +22395,26 @@ class App(tk.Tk):
                 force_wait_autocad(app, 0.8)
                 layouts = _iter_com_layouts(doc, include_model=False, include_paperspace=True)
                 names = [name for name, _ in layouts]
+                page_setups = ["<Use Layout Saved Settings>"]
+                try:
+                    pcs = doc.PlotConfigurations
+                    for i in range(int(pcs.Count)):
+                        try:
+                            pc = pcs.Item(i)
+                            nm = str(pc.Name or "").strip()
+                            if nm and nm not in page_setups:
+                                page_setups.append(nm)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
                 def apply_names():
                     self.cpc_master_layout_combo.configure(values=names)
-                    if names:
+                    if names and self.cpc_master_layout.get() not in names:
                         self.cpc_master_layout.set(names[0])
+                    self.cpc_page_setup_combo.configure(values=page_setups)
+                    if page_setups and self.cpc_page_setup.get() not in page_setups:
+                        self.cpc_page_setup.set(page_setups[0])
                 self.after(0, apply_names)
             except Exception as exc:
                 self._log(f"Could not load MASTER layouts: {exc}", "error")
@@ -21070,6 +22425,211 @@ class App(tk.Tk):
                 if should_quit:
                     try: app.Quit()
                     except Exception: pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cpc_show_settings_dialog(self, extracted: dict, applied: Optional[dict] = None):
+        # Reliable plain-Tk viewer styled with the same COLORS palette as the main window.
+        from tkinter import scrolledtext
+
+        def mode_name(v):
+            if v is None:
+                return "<unknown>"
+            try:
+                return "CTB" if int(v) == 1 else "STB"
+            except Exception:
+                return str(v)
+
+        ordered = [
+            ("MASTER DWG", "source_dwg"),
+            ("MASTER Layout", "source_layout"),
+            ("Page Setup", "source_page_setup"),
+            ("Profile source", "profile_source"),
+            ("Plotter", "ConfigName"),
+            ("Paper / Media", "CanonicalMediaName"),
+            ("CTB / STB", "StyleSheet"),
+            ("Plot-style mode", "PSTYLEMODE"),
+            ("Plot type", "PlotType"),
+            ("WindowToPlot", "WindowToPlot"),
+            ("Center plot", "CenterPlot"),
+            ("Plot origin", "PlotOrigin"),
+            ("Use standard scale", "UseStandardScale"),
+            ("Standard scale", "StandardScale"),
+            ("Custom scale", "CustomScaleTuple"),
+            ("Rotation", "PlotRotation"),
+            ("Paper units", "PlotPaperUnits"),
+            ("Plot with styles", "PlotWithPlotStyles"),
+            ("Plot with lineweights", "PlotWithLineweights"),
+            ("Scale lineweights", "ScaleLineweights"),
+            ("Plot transparency", "PlotTransparency"),
+            ("Plot hidden", "PlotHidden"),
+            ("Plot viewport borders", "PlotViewportBorders"),
+        ]
+
+        lines = ["EXTRACTED MASTER SETTINGS", "=" * 72]
+        for label_text, key in ordered:
+            value = extracted.get(key)
+            if key == "PSTYLEMODE":
+                value = f"{value} ({mode_name(value)})"
+            lines.append(f"{label_text:<24}: {value}")
+
+        if applied:
+            lines += ["", "LAST ACTUAL SETTINGS REPORTED BY AUTOCAD", "=" * 72]
+            lines.append(f"{'Target Layout':<24}: {applied.get('target_layout')}")
+            for label_text, key in ordered[4:]:
+                value = applied.get(key)
+                if key == "PSTYLEMODE":
+                    value = f"{value} ({mode_name(value)})"
+                lines.append(f"{label_text:<24}: {value}")
+        else:
+            lines += ["", "No target layout has been plotted in this batch yet."]
+
+        content = "\n".join(lines)
+
+        win = tk.Toplevel(self)
+        win.title("CAD Plot Center - Applied Settings")
+        win.geometry("860x700")
+        win.minsize(720, 520)
+        win.configure(bg=COLORS["bg"])
+        try:
+            win.transient(self)
+        except Exception:
+            pass
+
+        header = tk.Frame(
+            win, bg=COLORS["card"],
+            highlightthickness=1, highlightbackground=COLORS["stroke"]
+        )
+        header.pack(fill="x", padx=12, pady=(12, 8))
+        tk.Label(
+            header, text="CAD Plot Center Applied Settings",
+            bg=COLORS["card"], fg=COLORS["text"],
+            font=("Segoe UI", 14, "bold"), anchor="w"
+        ).pack(fill="x", padx=14, pady=(12, 2))
+        tk.Label(
+            header,
+            text="Current MASTER/Page Setup profile. 'Last actual' shows what AutoCAD reported after applying it to the most recently plotted target layout.",
+            bg=COLORS["card"], fg=COLORS["subtext"],
+            font=("Segoe UI", 9), anchor="w", justify="left", wraplength=800
+        ).pack(fill="x", padx=14, pady=(0, 12))
+
+        viewer_host = tk.Frame(
+            win, bg="#0a1422",
+            highlightthickness=1, highlightbackground=COLORS["stroke"]
+        )
+        viewer_host.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        viewer_host.grid_rowconfigure(0, weight=1)
+        viewer_host.grid_columnconfigure(0, weight=1)
+
+        viewer = tk.Text(
+            viewer_host, wrap="none",
+            bg="#0a1422", fg=COLORS["subtext"],
+            insertbackground=COLORS["text"],
+            selectbackground="#24476d", selectforeground=COLORS["text"],
+            font=("Cascadia Mono", 9),
+            relief="flat", borderwidth=0, highlightthickness=0,
+            padx=12, pady=12,
+        )
+        viewer.grid(row=0, column=0, sticky="nsew")
+
+        viewer_ybar = ttk.Scrollbar(
+            viewer_host, orient="vertical", command=viewer.yview,
+            style="Dark.Vertical.TScrollbar"
+        )
+        viewer_ybar.grid(row=0, column=1, sticky="ns")
+        viewer_xbar = ttk.Scrollbar(
+            viewer_host, orient="horizontal", command=viewer.xview,
+            style="Dark.Horizontal.TScrollbar"
+        )
+        viewer_xbar.grid(row=1, column=0, sticky="ew")
+        viewer.configure(yscrollcommand=viewer_ybar.set, xscrollcommand=viewer_xbar.set)
+
+        viewer.insert("1.0", content)
+        viewer.see("1.0")
+
+        viewer.tag_configure("section", foreground=COLORS["accent"], font=("Cascadia Mono", 9, "bold"))
+        viewer.tag_configure("muted", foreground=COLORS["muted"])
+        for marker in ("EXTRACTED MASTER SETTINGS", "LAST ACTUAL SETTINGS REPORTED BY AUTOCAD"):
+            pos = viewer.search(marker, "1.0", stopindex="end")
+            if pos:
+                viewer.tag_add("section", pos, f"{pos}+{len(marker)}c")
+        no_target = "No target layout has been plotted in this batch yet."
+        pos = viewer.search(no_target, "1.0", stopindex="end")
+        if pos:
+            viewer.tag_add("muted", pos, f"{pos}+{len(no_target)}c")
+
+        def _readonly(event):
+            ctrl = (event.state & 0x4) != 0
+            key = str(event.keysym).lower()
+            if ctrl and key == "a":
+                viewer.tag_add("sel", "1.0", "end-1c")
+                return "break"
+            if ctrl and key == "c":
+                return None
+            if event.keysym in {
+                "Left", "Right", "Up", "Down", "Prior", "Next",
+                "Home", "End", "Tab", "ISO_Left_Tab"
+            }:
+                return None
+            return "break"
+        viewer.bind("<KeyPress>", _readonly)
+
+        footer = tk.Frame(win, bg=COLORS["bg"])
+        footer.pack(fill="x", padx=12, pady=(0, 12))
+        close_btn = tk.Button(
+            footer, text="Close", command=win.destroy,
+            bg=COLORS["button"], fg=COLORS["text"],
+            activebackground=COLORS["button_hover"], activeforeground=COLORS["text"],
+            relief="flat", bd=0, padx=22, pady=7,
+            highlightthickness=1, highlightbackground=COLORS["field_border"],
+            font=("Segoe UI", 9, "bold"), cursor="hand2"
+        )
+        close_btn.pack(side="right")
+
+        try:
+            win.update_idletasks()
+            win.deiconify()
+            win.lift()
+            viewer.focus_set()
+        except Exception:
+            pass
+
+    def _cpc_view_applied_settings(self):
+        # Always re-read the currently selected/auto MASTER from AutoCAD.
+        # This intentionally ignores _cpc_preview_master so deleted/changed CTB,
+        # media, plotter, window, scale, etc. cannot remain stale in memory.
+        self._cpc_preview_master = None
+        self._cpc_preview_last_applied = None
+        self._log("Refresh Plot Settings: clearing cache and reading the selected Page Setup or saved MASTER layout fresh from AutoCAD.", "info")
+
+        settings = self._settings()
+        settings["_cpc_force_master"] = None
+        settings["_batch_files"] = [str(Path(p)) for p in self.files if Path(p).suffix.lower() == ".dwg"]
+
+        def worker():
+            app_result = _get_autocad_application(self._log)
+            if app_result is None:
+                return
+            app, should_quit = app_result
+            try:
+                master = _cpc_find_master(app, settings, self._log)
+                self._cpc_preview_master = master
+                self._log(
+                    "MASTER settings refreshed from AutoCAD: "
+                    f"{Path(str(master.get('source_dwg') or '')).name} / {master.get('source_layout')} | "
+                    f"Page Setup={master.get('source_page_setup') or '<none>'} | Plotter={master.get('ConfigName')} | "
+                    f"Paper={master.get('CanonicalMediaName')} | Plot Style={master.get('StyleSheet') or '<none>'}",
+                    "ok",
+                )
+                self.after(0, lambda: self._cpc_show_settings_dialog(master, None))
+            except Exception as exc:
+                self._log(f"Could not read CAD Plot Center applied settings: {exc}", "error")
+                self.after(0, lambda: messagebox.showerror(APP_NAME, f"Could not read applied settings:\n{exc}"))
+            finally:
+                if should_quit:
+                    try:
+                        app.Quit()
+                    except Exception:
+                        pass
         threading.Thread(target=worker, daemon=True).start()
 
     def _plot_style_dropdown_values(self) -> List[str]:
@@ -21250,7 +22810,7 @@ class App(tk.Tk):
             return
 
         win = tk.Toplevel(self)
-        win.title("Rename Plot PDFs")
+        win.title("PDF Rename Manager")
         win.geometry("1040x650")
         win.minsize(820, 500)
         win.configure(bg=COLORS["bg"])
@@ -21259,21 +22819,52 @@ class App(tk.Tk):
 
         top = tk.Frame(win, bg=COLORS["bg"], padx=18, pady=16)
         top.pack(fill="x")
-        label(top, "Rename Plot PDFs", size=18, weight="bold").pack(anchor="w")
+        label(top, "PDF Rename Manager", size=18, weight="bold").pack(anchor="w")
         sublabel(top, "The original drawing and layout names remain visible. Edit only the PDF filename; the .pdf extension is applied automatically and is not shown.", 9).pack(anchor="w", pady=(4, 0))
-        sublabel(top, "Names entered for an individual layout are reused by Layout Separator when the same DWG is selected.", 9).pack(anchor="w", pady=(3, 0))
+        sublabel(top, "Use a DWG reader preset, import/export universal JSON, or edit the final PDF filename directly. Detected drawing numbers feed PDF Filename automatically.", 9).pack(anchor="w", pady=(3, 0))
 
         table_frame = tk.Frame(win, bg=COLORS["bg"], padx=18)
         table_frame.pack(fill="both", expand=True)
-        cols = ("drawing", "layout", "detected", "pdf")
+        # Keep the rename table compact: the detected drawing number is internal
+        # metadata and feeds PDF Filename directly, so it does not need its own
+        # visible column.
+        cols = ("drawing", "layout", "preset", "pdf_append", "pdf")
         tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
-        for col, text, width in [("drawing", "Drawing", 220), ("layout", "Original Layout Name", 190), ("detected", "Detected Drawing No.", 330), ("pdf", "PDF Filename", 360)]:
-            tree.heading(col, text=text)
-            tree.column(col, width=width, anchor="w", stretch=True)
+        tree.configure(displaycolumns=("drawing", "layout", "preset", "pdf"))
+        rename_col_specs = {
+            "drawing": ("Drawing", 150, 1.10),
+            "layout": ("Original Layout Name", 125, 0.90),
+            "preset": ("Preset", 85, 0.55),
+            "pdf_append": ("", 105, 0.45),
+            "pdf": ("PDF Filename", 255, 1.85),
+        }
+        for col, (text, minwidth, _weight) in rename_col_specs.items():
+            tree.heading(col, text=text, anchor="center")
+            tree.column(col, width=minwidth, minwidth=minwidth, anchor="center", stretch=False)
+
+        def _fit_pdf_rename_columns(_event=None):
+            """Fit centered columns to the actual Treeview width, not guessed pixels."""
+            try:
+                available = int(tree.winfo_width())
+                if available <= 1:
+                    available = int(table_frame.winfo_width()) - 24
+                available = max(available - 4, 1)
+                shown_cols = tuple(tree["displaycolumns"])
+                min_total = sum(rename_col_specs[col][1] for col in shown_cols)
+                extra = max(0, available - min_total)
+                total_weight = sum(rename_col_specs[col][2] for col in shown_cols) or 1.0
+                for col in shown_cols:
+                    _text, minwidth, weight = rename_col_specs[col]
+                    width = minwidth + int(extra * (weight / total_weight))
+                    tree.column(col, width=width, minwidth=minwidth, anchor="center", stretch=False)
+            except Exception:
+                pass
         ybar = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview, style="Dark.Vertical.TScrollbar")
         tree.configure(yscrollcommand=ybar.set)
         tree.pack(side="left", fill="both", expand=True)
         ybar.pack(side="right", fill="y")
+        tree.bind("<Configure>", _fit_pdf_rename_columns, add="+")
+        win.after(80, _fit_pdf_rename_columns)
 
         status = tk.StringVar(value="Scanning drawing layouts...")
         bottom = tk.Frame(win, bg=COLORS["bg"], padx=18, pady=12)
@@ -21293,19 +22884,67 @@ class App(tk.Tk):
         )
         status_label.grid(row=0, column=0, sticky="ew", pady=(0, 8))
 
-        button_row = tk.Frame(bottom, bg=COLORS["bg"])
-        button_row.grid(row=1, column=0, sticky="e")
+        # Compact two-row action area. Reader/import/export controls are grouped
+        # separately from rename/apply controls so the window stays readable at
+        # smaller sizes and matches the main-window visual hierarchy.
+        action_area = tk.Frame(bottom, bg=COLORS["bg"])
+        action_area.grid(row=1, column=0, sticky="ew")
+        action_area.columnconfigure(0, weight=1)
 
-        save_text = "Apply Names and Start Conversion" if start_conversion else "Apply PDF Names"
-        ttk.Button(button_row, text="Close", command=win.destroy).pack(side="left", padx=(0, 8))
-        ttk.Button(button_row, text="Clear Custom Names", command=lambda: self._clear_pdf_rename_rows(tree)).pack(side="left", padx=(0, 8))
-        read_dwg_btn = ttk.Button(button_row, text="Opera Read DWG Nos.", state="disabled", width=20)
-        read_dwg_btn.pack(side="left", padx=(0, 8))
-        import_txt_btn = ttk.Button(button_row, text="Import Names JSON", state="disabled", width=19)
+        reader_row = tk.Frame(action_area, bg=COLORS["bg"])
+        reader_row.grid(row=0, column=0, sticky="ew", pady=(0, 7))
+        tk.Label(
+            reader_row, text="DWG data:", bg=COLORS["bg"], fg=COLORS["subtext"],
+            font=("Segoe UI", 9), anchor="w"
+        ).pack(side="left", padx=(0, 7))
+
+        # Project-specific reader preset selection is shared with app preferences.
+        # Restore the last selected preset (including EVL or user presets) each time
+        # PDF Rename Manager opens. A deleted preset safely falls back to Opera.
+        read_dwg_preset = self.dwg_reader_last_preset
+        read_dwg_preset.set(_restore_dwg_reader_preset(
+            read_dwg_preset.get(), self.external_dwg_reader_presets))
+        read_dwg_btn = ttk.Combobox(
+            reader_row,
+            textvariable=read_dwg_preset,
+            values=tuple(_reader_preset_names(self.external_dwg_reader_presets)),
+            width=16,
+            state="disabled",
+            font=("Segoe UI", 10),
+            style="Readable.TCombobox",
+        )
+        read_dwg_btn.pack(side="left", padx=(0, 6))
+        preset_type_var = tk.StringVar(value="Built-in")
+        tk.Label(
+            reader_row, textvariable=preset_type_var, bg=COLORS["bg"], fg=COLORS["subtext"],
+            font=("Segoe UI", 9), width=9, anchor="w"
+        ).pack(side="left", padx=(0, 8))
+        run_reader_btn = ttk.Button(reader_row, text="Read DWG Data", state="disabled", width=15)
+        run_reader_btn.pack(side="left", padx=(0, 8))
+        add_preset_btn = ttk.Button(reader_row, text="Add Preset", state="normal", width=11)
+        add_preset_btn.pack(side="left", padx=(0, 8))
+        delete_preset_btn = ttk.Button(reader_row, text="Delete Preset", state="disabled", width=14)
+        delete_preset_btn.pack(side="left", padx=(0, 8))
+        import_txt_btn = ttk.Button(reader_row, text="Import JSON", state="disabled", width=14)
         import_txt_btn.pack(side="left", padx=(0, 8))
-        export_txt_btn = ttk.Button(button_row, text="Export Names JSON", state="disabled", width=19)
-        export_txt_btn.pack(side="left", padx=(0, 8))
-        save_btn = ttk.Button(button_row, text=save_text, style="Accent.TButton", state="disabled")
+        export_txt_btn = ttk.Button(reader_row, text="Export JSON", state="disabled", width=14)
+        export_txt_btn.pack(side="left")
+
+        preset_hint = tk.Label(
+            action_area,
+            text="The selected preset is used only when Read DWG Data is clicked. Import JSON loads data/presets without running AutoCAD.",
+            bg=COLORS["bg"], fg=COLORS["subtext"], font=("Segoe UI", 8), anchor="w", justify="left",
+        )
+        preset_hint.grid(row=1, column=0, sticky="ew", pady=(0, 7))
+
+        rename_row = tk.Frame(action_area, bg=COLORS["bg"])
+        rename_row.grid(row=2, column=0, sticky="e")
+        save_text = "Apply Names and Start Conversion" if start_conversion else "Apply PDF Names"
+        ttk.Button(rename_row, text="Close", command=win.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(rename_row, text="Clear Names", command=lambda: self._clear_pdf_rename_rows(tree)).pack(side="left", padx=(0, 8))
+        use_filename_btn = ttk.Button(rename_row, text="Use DWG Filename", state="disabled", width=18)
+        use_filename_btn.pack(side="left", padx=(0, 8))
+        save_btn = ttk.Button(rename_row, text=save_text, style="Accent.TButton", state="disabled")
         save_btn.pack(side="left")
 
         rows: Dict[str, tuple[Path, str]] = {}
@@ -21320,33 +22959,100 @@ class App(tk.Tk):
         else:
             sublabel(top, "Merge layouts is OFF: individual layout PDF filenames are shown.", 9).pack(anchor="w", pady=(3, 0))
 
+        def _evl_pdf_row(iid: str, info: Dict[str, str], force_name: bool = True):
+            """Update EVL display on the Tk thread; PDF suffix is independent."""
+            if not tree.exists(iid):
+                return
+            row_info = rows.get(iid)
+            if not row_info or row_info[1] == "__MERGED__":
+                return
+            dwg, layout_name = row_info
+            key = _pdf_rename_key(dwg, layout_name)
+            detected = str(info.get("append_value") or "").strip()
+            self.evl_pdf_append_map.setdefault(key, detected)
+            self.evl_cad_append_map.setdefault(key, detected)
+            pdf_append = self.evl_pdf_append_map[key]
+            tree.set(iid, "preset", "EVL")
+            tree.set(iid, "pdf_append", pdf_append)
+            number = str(info.get("drawing_no") or "").strip()
+            if number and force_name:
+                # For EVL, an imported/applied pdf_file_name is the plotting
+                # filename. Re-reading title-block data must not replace it.
+                applied_pdf = next(
+                    (self.pdf_rename_map.get(k) for k in _pdf_rename_keys(dwg, layout_name)
+                     if self.pdf_rename_map.get(k)), ""
+                )
+                tree.set(iid, "pdf", _pdf_safe_stem(
+                    applied_pdf or _evl_stem(number, pdf_append, "PDF"), "Drawing"
+                ))
+            _update_evl_pdf_column_visibility()
+
+        def _update_evl_pdf_column_visibility():
+            # Keep PDF append metadata for EVL file naming and JSON exchange,
+            # but always display only the complete PDF filename (no append cell).
+            tree.configure(displaycolumns=("drawing", "layout", "preset", "pdf"))
+            _fit_pdf_rename_columns()
+
         def edit_cell(event):
             if tree.identify("region", event.x, event.y) != "cell":
                 return
             row = tree.identify_row(event.y)
             col_id = tree.identify_column(event.x)
-            if not row or col_id != "#4":
+            if not row:
                 return
+            displayed = tuple(tree["displaycolumns"])
+            offset = int(col_id[1:]) - 1
+            if offset < 0 or offset >= len(displayed):
+                return
+            column = displayed[offset]
+            if column not in {"pdf", "pdf_append"}:
+                return
+            row_info = rows.get(row)
+            if column == "pdf_append":
+                if not row_info or row_info[1] == "__MERGED__":
+                    return
+                cache = self.drawing_number_cache.get(_drawing_number_cache_key(*row_info), {})
+                if not _evl_is_cache(cache):
+                    return
             x, y, w, h = tree.bbox(row, col_id)
-            vals = list(tree.item(row, "values"))
+            old = tree.set(row, column)
             entry = tk.Entry(tree, bg=COLORS["field_bg"], fg=COLORS["field_fg"], insertbackground=COLORS["field_fg"])
-            entry.insert(0, _pdf_safe_stem(vals[3], "Drawing"))
+            entry.insert(0, old if column == "pdf_append" else _pdf_safe_stem(old, "Drawing"))
             entry.select_range(0, "end")
             entry.focus_set()
             entry.place(x=x, y=y, width=w, height=h)
             def save(_e=None):
                 if not entry.winfo_exists():
                     return
-                vals[3] = _pdf_safe_stem(entry.get(), "Drawing")
-                tree.item(row, values=vals)
+                try:
+                    value = (_evl_append(entry.get()) if column == "pdf_append"
+                             else _pdf_safe_stem(entry.get(), "Drawing"))
+                except ValueError as exc:
+                    messagebox.showerror("EVL PDF Append", str(exc), parent=win)
+                    entry.focus_set()
+                    return
+                tree.set(row, column, value)
+                if column == "pdf_append" and row_info:
+                    dwg, layout_name = row_info
+                    key = _pdf_rename_key(dwg, layout_name)
+                    self.evl_pdf_append_map[key] = value
+                    cache = self.drawing_number_cache.get(_drawing_number_cache_key(dwg, layout_name), {})
+                    drawing_no = str(cache.get("drawing_no") or "").strip()
+                    if drawing_no:
+                        tree.set(row, "pdf", _pdf_safe_stem(_evl_stem(drawing_no, value, "PDF"), "Drawing"))
                 active_editor["entry"] = None
                 active_editor["save"] = None
                 entry.destroy()
+            def cancel(_e=None):
+                active_editor["entry"] = None
+                active_editor["save"] = None
+                if entry.winfo_exists():
+                    entry.destroy()
             active_editor["entry"] = entry
             active_editor["save"] = save
             entry.bind("<Return>", save)
             entry.bind("<FocusOut>", save)
-            entry.bind("<Escape>", lambda _e: entry.destroy())
+            entry.bind("<Escape>", cancel)
         tree.bind("<Double-1>", edit_cell)
 
         def _commit_active_pdf_name_edit():
@@ -21394,35 +23100,99 @@ class App(tk.Tk):
                     drawing_text = Path(str(vals[0])).stem if vals else ""
                     layout_text = str(vals[1]) if len(vals) > 1 else ""
 
-                detected_no = str(tree.set(iid, "detected") or "").strip()
+                cache_info = {}
+                detected_no = ""
                 append_value = ""
                 drawing_title = ""
                 if row_info and layout_name != "__MERGED__":
-                    cache_info = self.drawing_number_cache.get(_drawing_number_cache_key(dwg, layout_name), {})
-                    append_value = str((cache_info or {}).get("append_value") or "").strip()
-                    drawing_title = _tb_clean_export_mtext((cache_info or {}).get("export_text") or "")
-                pdf_name = _pdf_safe_stem(tree.set(iid, "pdf"), "Drawing")
+                    cache_info = self.drawing_number_cache.get(_drawing_number_cache_key(dwg, layout_name), {}) or {}
+                    detected_no = str(cache_info.get("drawing_no") or "").strip()
+                    append_value = str(cache_info.get("append_value") or "").strip()
+                    drawing_title = _tb_clean_export_mtext(cache_info.get("export_text") or "")
+                pdf_name = str(tree.set(iid, "pdf") or "").strip()
+                if pdf_name.lower().endswith(".pdf"):
+                    pdf_name = pdf_name[:-4]
+                reader_preset = (
+                    str((cache_info or {}).get("reader_preset") or tree.set(iid, "preset") or "").strip()
+                    if row_info and layout_name != "__MERGED__" else ""
+                )
+                if reader_preset.casefold().endswith(" (missing)"):
+                    reader_preset = reader_preset[:-len(" (missing)")]
+                # Only a real, known preset may be exported as a reader identity.
+                if reader_preset.casefold() not in {"opera", "evl", *self.external_dwg_reader_presets}:
+                    reader_preset = ""
 
-                export_rows.append({
-                    "No": number,
-                    "Drawing": drawing_text,
-                    "Layout": layout_text,
-                    "Detected Drawing No": detected_no,
-                    "Append": append_value,
-                    "PDF Filename": pdf_name,
-                    "Drawing Title": drawing_title,
-                })
+                export_record = {
+                    "no": number,
+                    "drawing": drawing_text,
+                    "layout": layout_text,
+                    "drawing_no": detected_no,
+                    "append": append_value,
+                    "pdf_file_name": pdf_name,
+                    "drawing_title": drawing_title,
+                    "reader_preset": reader_preset or None,
+                }
+                if row_info and layout_name != "__MERGED__" and reader_preset.casefold() == "evl":
+                    key = _pdf_rename_key(dwg, layout_name)
+                    cad_name = self.evl_cad_name_map.get(key)
+                    if not cad_name and detected_no:
+                        cad_name = _evl_stem(
+                            detected_no, self.evl_cad_append_map.get(key, append_value), "CAD"
+                        )
+                    # EVL output filenames encode independently edited PDF/CAD
+                    # tags; neither value needs its own JSON field.
+                    export_record["cad_file_name"] = _layout_sep_display_stem(cad_name or "", ".dwg")
+                export_rows.append(export_record)
+
+            warnings = _exchange_export_name_warnings(export_rows)
+            if warnings:
+                preview = "\n".join(warnings[:12])
+                if len(warnings) > 12:
+                    preview += f"\n... and {len(warnings) - 12} other issue(s)."
+                if not messagebox.askyesno(
+                    "Check Export Names",
+                    f"Found {len(warnings)} possible naming issue(s):\n\n{preview}\n\nExport anyway?",
+                    parent=win,
+                ):
+                    status.set("JSON export canceled: review the filenames shown in the table.")
+                    return
 
             payload = {
-                "format": "CAD Plot Center PDF Rename",
+                "format": "Drawing Metadata Exchange",
                 "version": 1,
-                "rows": export_rows,
+                "source_app": "CAD Plot Center",
+                "presets": _exchange_used_reader_presets(export_rows, self.external_dwg_reader_presets),
+                "records": export_rows,
             }
             try:
-                Path(path).write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                # Keep the exchange JSON human-readable, but render the small
+                # coordinate-box arrays on one line instead of one number per line.
+                json_text = json.dumps(payload, ensure_ascii=False, indent=2)
+                compact_box_keys = (
+                    "drawing_no_box",
+                    "append_box",
+                    "drawing_title_box",
+                    "fallback_drawing_no_box",
+                    "fallback_append_box",
+                    "fallback_drawing_title_box",
                 )
+                for box_key in compact_box_keys:
+                    pattern = re.compile(
+                        r'(\"' + re.escape(box_key) + r'\"\s*:\s*)\[\s*([^\[\]]*?)\s*\]',
+                        re.DOTALL,
+                    )
+
+                    def _compact_box(match):
+                        values = [part.strip() for part in match.group(2).replace("\n", " ").split(",") if part.strip()]
+                        return match.group(1) + "[" + ", ".join(values) + "]"
+
+                    json_text = pattern.sub(_compact_box, json_text)
+
+                # Validate the exact formatted text before writing it. This
+                # guarantees the compact-array post-processing can never leave a
+                # trailing comma or otherwise malformed JSON on disk.
+                json.loads(json_text)
+                Path(path).write_text(json_text, encoding="utf-8")
             except Exception as exc:
                 messagebox.showerror("Export Names JSON", f"Could not export names:\n{exc}", parent=win)
                 return
@@ -21455,7 +23225,8 @@ class App(tk.Tk):
             # Normal CAD Plot Center JSON uses Drawing + Layout.
             # BBS Transformer Rename may use Drawing=null_bbs_source/null/blank,
             # in which case a unique current Layout name is enough to match.
-            target_by_key: Dict[tuple[str, str], str] = {}
+            target_by_key: Dict[tuple[str, str], list[str]] = {}
+            target_by_path: Dict[tuple[str, str], str] = {}
             target_by_layout: Dict[str, list[str]] = {}
             for iid in items:
                 row_info = rows.get(iid)
@@ -21470,7 +23241,9 @@ class App(tk.Tk):
                     drawing_name = str(vals[0])
                     layout_name_text = str(vals[1])
                 key = _rename_txt_key(drawing_name, layout_name_text)
-                target_by_key[key] = iid
+                target_by_key.setdefault(key, []).append(iid)
+                if row_info:
+                    target_by_path[(_exchange_path_key(dwg), layout_name_text.strip().casefold())] = iid
                 layout_key = layout_name_text.strip().casefold()
                 if layout_key:
                     target_by_layout.setdefault(layout_key, []).append(iid)
@@ -21486,17 +23259,30 @@ class App(tk.Tk):
 
             def apply_record(record):
                 nonlocal applied, unmatched, blank_kept, duplicate_keys, ambiguous_layouts
-                drawing_text = str(record.get("Drawing", "")).strip()
-                layout_text = str(record.get("Layout", "")).strip()
-                detected_text = str(record.get("Detected Drawing No", record.get("Drawing No", "")) or "").strip()
-                append_text = str(record.get("Append", record.get("Suffix", "")) or "").strip()
+                drawing_text = str(record.get("drawing", record.get("Drawing", "")) or "").strip()
+                layout_text = str(record.get("layout", record.get("Layout", "")) or "").strip()
+                detected_text = str(
+                    record.get("drawing_no", record.get("Detected Drawing No", record.get("Drawing No", ""))) or ""
+                ).strip()
+                append_text = str(record.get("append", record.get("Append", record.get("Suffix", ""))) or "").strip()
                 drawing_title = _tb_clean_export_mtext(
-                    record.get("Drawing Title", record.get("Extracted Text", record.get("Export Text", ""))) or ""
+                    record.get("drawing_title", record.get("Drawing Title", record.get("Extracted Text", record.get("Export Text", "")))) or ""
                 )
-                new_name = str(record.get("PDF Filename", record.get("New PDF Name", record.get("PDF Name", ""))) or "").strip()
+                # EVL JSON has two independent output names: pdf_file_name is
+                # used for PDF plotting; cad_file_name is used by Separator.
+                explicit_pdf_file_name = str(record.get("pdf_file_name") or "").strip()
+                new_name = str(
+                    explicit_pdf_file_name or record.get("file_name") or
+                    record.get("PDF Filename") or record.get("New PDF Name") or record.get("PDF Name") or ""
+                ).strip()
+                record_preset = str(record.get("reader_preset", record.get("Reader Preset", "")) or "").strip()
+                pdf_append_text = record.get("pdf_append", record.get("PDF[Append]", record.get("PDF [Append]")))
+                cad_append_text = record.get("cad_append", record.get("CAD[Append]", record.get("CAD [Append]")))
+                cad_file_name = str(record.get("cad_file_name", record.get("CAD Filename", "")) or "").strip()
 
                 drawing_cf = drawing_text.casefold()
-                use_layout_only = bbs_layout_only_mode and drawing_cf in {"", "null", "none", "null_bbs_source"}
+                universal_layout_only_mode = json_format.casefold() == "drawing metadata exchange".casefold()
+                use_layout_only = (bbs_layout_only_mode or universal_layout_only_mode) and drawing_cf in {"", "null", "none", "null_bbs_source"}
 
                 if use_layout_only:
                     candidates = target_by_layout.get(layout_text.casefold(), [])
@@ -21514,14 +23300,34 @@ class App(tk.Tk):
                         unmatched += 1
                         return
                 else:
-                    key = _rename_txt_key(drawing_text, layout_text)
-                    iid = target_by_key.get(key)
+                    import_path = _exchange_path_key(
+                        record.get("drawing_full_path") or record.get("dwg_path") or ""
+                    )
+                    iid = target_by_path.get((import_path, layout_text.casefold())) if import_path else None
                     if iid is None:
-                        unmatched += 1
-                        return
+                        key = _rename_txt_key(drawing_text, layout_text)
+                        candidates = target_by_key.get(key, [])
+                        if len(candidates) == 1:
+                            iid = candidates[0]
+                        elif len(candidates) > 1:
+                            ambiguous_layouts += 1
+                            self._log(
+                                f"Rename JSON skipped ambiguous source '{drawing_text}' / '{layout_text}': "
+                                "multiple queued DWGs have this name. Provide a matching drawing_full_path.",
+                                "warn",
+                            )
+                            return
+                        else:
+                            unmatched += 1
+                            return
+
+                if record_preset:
+                    preset_display = record_preset
+                    if record_preset.casefold() not in {"opera", "evl"} and record_preset.casefold() not in self.external_dwg_reader_presets:
+                        preset_display = f"{record_preset} (missing)"
+                    tree.set(iid, "preset", preset_display)
 
                 if detected_text:
-                    tree.set(iid, "detected", detected_text)
                     row_info = rows.get(iid)
                     if row_info:
                         dwg, layout_name = row_info
@@ -21534,9 +23340,65 @@ class App(tk.Tk):
                             if drawing_title:
                                 cache_info["export_text"] = drawing_title
                                 cache_info["export_text_source"] = "JSON import"
-                            cache_info["pdf_stem"] = f"{detected_text}-{append_text}" if append_text else detected_text
+                            if record_preset:
+                                cache_info["reader_preset"] = record_preset
+                            cache_info["pdf_stem"] = (
+                                _evl_stem(detected_text, append_text, "PDF")
+                                if record_preset.casefold() == "evl"
+                                else (f"{detected_text}-{append_text}" if append_text else detected_text)
+                            )
                             self.drawing_number_cache[cache_key] = cache_info
 
+                row_info = rows.get(iid)
+                active_info = (
+                    self.drawing_number_cache.get(_drawing_number_cache_key(*row_info), {})
+                    if row_info and row_info[1] != "__MERGED__" else {}
+                )
+                if row_info and row_info[1] != "__MERGED__" and (record_preset.casefold() == "evl" or _evl_is_cache(active_info)):
+                    dwg, layout_name = row_info
+                    key = _pdf_rename_key(dwg, layout_name)
+                    try:
+                        pdf_in_filename = _evl_tagged_append(new_name, "PDF")
+                        cad_in_filename = _evl_tagged_append(cad_file_name, "CAD")
+                        pdf_append_val = _evl_append(
+                            pdf_in_filename if pdf_in_filename is not None else
+                            (pdf_append_text if pdf_append_text is not None else append_text)
+                        )
+                        cad_append_val = _evl_append(
+                            cad_in_filename if cad_in_filename is not None else
+                            (cad_append_text if cad_append_text is not None else append_text)
+                        )
+                    except ValueError as exc:
+                        self._log(f"Skipped invalid EVL suffix for {dwg.name} / {layout_name}: {exc}", "warn")
+                        unmatched += 1
+                        return
+                    self.evl_pdf_append_map[key] = pdf_append_val
+                    self.evl_cad_append_map[key] = cad_append_val
+                    # A JSON row can identify an EVL layout even when it has
+                    # no detectable drawing number. Keep its preset identity so
+                    # Layout Separator still exposes the CAD append field.
+                    cache_key = _drawing_number_cache_key(dwg, layout_name)
+                    imported_cache = dict(self.drawing_number_cache.get(cache_key, {}) or {})
+                    imported_cache["reader_preset"] = "EVL"
+                    if append_text:
+                        imported_cache["append_value"] = append_text
+                    self.drawing_number_cache[cache_key] = imported_cache
+                    number_for_names = detected_text or str(imported_cache.get("drawing_no") or "")
+                    if cad_file_name:
+                        self.evl_cad_name_map[key] = _evl_upgrade_legacy_stem(
+                            _layout_sep_display_stem(cad_file_name, ".dwg"),
+                            number_for_names, cad_append_val, "CAD"
+                        )
+                    tree.set(iid, "pdf_append", pdf_append_val)
+                    tree.set(iid, "preset", "EVL")
+                    if new_name:
+                        new_name = _evl_upgrade_legacy_stem(
+                            _pdf_safe_stem(new_name, "Drawing"),
+                            number_for_names, pdf_append_val, "PDF"
+                        )
+                    elif number_for_names:
+                        new_name = _evl_stem(number_for_names, pdf_append_val, "PDF")
+                    _update_evl_pdf_column_visibility()
                 if not new_name and detected_text:
                     if append_text and not detected_text.endswith("-" + append_text):
                         new_name = f"{detected_text}-{append_text}"
@@ -21545,7 +23407,15 @@ class App(tk.Tk):
                 if not new_name:
                     blank_kept += 1
                     return
-                tree.set(iid, "pdf", _pdf_safe_stem(new_name, "Drawing"))
+                applied_pdf_stem = _pdf_safe_stem(new_name, "Drawing")
+                tree.set(iid, "pdf", applied_pdf_stem)
+                if (explicit_pdf_file_name and row_info and row_info[1] != "__MERGED__"
+                        and (record_preset.casefold() == "evl" or _evl_is_cache(active_info))):
+                    # EVL-only: importing JSON applies pdf_file_name directly
+                    # to the same map used by Convert All / PlotToFile. The
+                    # user does not have to press Apply PDF Names a second time.
+                    for name_key in _pdf_rename_keys(*row_info):
+                        self.pdf_rename_map[name_key] = applied_pdf_stem
                 applied += 1
 
             suffix = Path(path).suffix.lower()
@@ -21556,10 +23426,51 @@ class App(tk.Tk):
                     messagebox.showerror("Import Names JSON", f"Could not import JSON:\n{exc}", parent=win)
                     return
 
+                imported_presets = []
+                ignored_builtin_opera = False
+                ignored_builtin_evl = False
                 if isinstance(data, dict):
                     json_format = str(data.get("format", data.get("Format", "")) or "").strip()
-                    bbs_layout_only_mode = json_format.casefold() == "bbs transformer rename".casefold()
-                    records = data.get("rows", data.get("Rows", []))
+                    format_cf = json_format.casefold()
+                    bbs_layout_only_mode = format_cf == "bbs transformer rename".casefold()
+
+                    if format_cf == "drawing metadata exchange".casefold():
+                        records = data.get("records", data.get("rows", data.get("Rows", [])))
+                        imported_presets = data.get("presets", [])
+                        if not isinstance(imported_presets, list):
+                            imported_presets = []
+                        # Opera is protected: JSON may carry a portable copy for other
+                        # apps, but it never replaces CAD Plot Center's hard-coded reader.
+                        imported_external_count = 0
+                        for preset in imported_presets:
+                            if isinstance(preset, dict):
+                                protected_name = str(preset.get("preset_name", preset.get("name", ""))).strip().casefold()
+                                if protected_name in {"opera", "evl"}:
+                                    if protected_name == "opera":
+                                        ignored_builtin_opera = True
+                                    else:
+                                        ignored_builtin_evl = True
+                                    continue
+                            normalized = _normalize_external_reader_preset(preset)
+                            if normalized:
+                                self.external_dwg_reader_presets[normalized["preset_name"].casefold()] = normalized
+                                imported_external_count += 1
+                        if imported_external_count:
+                            try:
+                                preset_store = _save_external_reader_presets(self.external_dwg_reader_presets)
+                                preset_names = _reader_preset_names(self.external_dwg_reader_presets)
+                                read_dwg_btn.configure(values=tuple(preset_names))
+                                if str(read_dwg_preset.get() or "").strip() not in preset_names:
+                                    read_dwg_preset.set("Opera")
+                                    preset_type_var.set("Built-in")
+                                self._log(
+                                    f"Saved {imported_external_count} external DWG reader preset(s) for future sessions: {preset_store}",
+                                    "ok",
+                                )
+                            except Exception as exc:
+                                self._log(f"Could not persist imported DWG reader presets: {exc}", "warn")
+                    else:
+                        records = data.get("rows", data.get("Rows", data.get("records", [])))
                 elif isinstance(data, list):
                     json_format = "legacy JSON list"
                     bbs_layout_only_mode = False
@@ -21567,7 +23478,7 @@ class App(tk.Tk):
                 else:
                     records = []
                 if not isinstance(records, list):
-                    messagebox.showerror("Import Names JSON", "JSON does not contain a valid rows list.", parent=win)
+                    messagebox.showerror("Import Names JSON", "JSON does not contain a valid records/rows list.", parent=win)
                     return
 
                 seen_keys = set()
@@ -21575,12 +23486,17 @@ class App(tk.Tk):
                     if not isinstance(record, dict):
                         unmatched += 1
                         continue
-                    rec_drawing = str(record.get("Drawing", "") or "").strip()
-                    rec_layout = str(record.get("Layout", "") or "").strip()
-                    if bbs_layout_only_mode and rec_drawing.casefold() in {"", "null", "none", "null_bbs_source"}:
+                    rec_drawing = str(record.get("drawing", record.get("Drawing", "")) or "").strip()
+                    rec_layout = str(record.get("layout", record.get("Layout", "")) or "").strip()
+                    if (bbs_layout_only_mode or json_format.casefold() == "drawing metadata exchange".casefold()) and rec_drawing.casefold() in {"", "null", "none", "null_bbs_source"}:
                         key = ("__layout_only__", rec_layout.casefold())
                     else:
-                        key = _rename_txt_key(rec_drawing, rec_layout)
+                        rec_path = _exchange_path_key(
+                            record.get("drawing_full_path") or record.get("dwg_path") or ""
+                        )
+                        key = (
+                            "__full_path__", rec_path, rec_layout.casefold()
+                        ) if rec_path else _rename_txt_key(rec_drawing, rec_layout)
                     if key in seen_keys:
                         duplicate_keys += 1
                     seen_keys.add(key)
@@ -21621,7 +23537,15 @@ class App(tk.Tk):
                             applied += 1
 
             details = [f"Imported {applied} PDF filename(s) from {Path(path).name} ({source_kind})."]
-            if suffix == ".json" and bbs_layout_only_mode:
+            if suffix == ".json" and json_format.casefold() == "drawing metadata exchange".casefold():
+                details.append("Format: Drawing Metadata Exchange. null/blank Drawing records may match by unique Layout; otherwise Drawing + Layout is used.")
+                if 'ignored_builtin_opera' in locals() and ignored_builtin_opera:
+                    details.append("Imported Opera metadata was ignored; the protected Opera reader was not overwritten.")
+                if 'ignored_builtin_evl' in locals() and ignored_builtin_evl:
+                    details.append("Imported EVL metadata was ignored; the protected hard-coded EVL reader was not overwritten.")
+                if 'imported_external_count' in locals() and imported_external_count:
+                    details.append(f"{imported_external_count} external DWG reader preset(s) were saved and added to Read DWG Data for future sessions.")
+            elif suffix == ".json" and bbs_layout_only_mode:
                 details.append("Format: BBS Transformer Rename. null_bbs_source/null/blank Drawing rows matched by unique Layout; other rows matched by Drawing + Layout.")
             else:
                 details.append("Matched by Drawing + Layout.")
@@ -21637,17 +23561,54 @@ class App(tk.Tk):
             status.set(" ".join(details))
             self._log(" ".join(details), "ok")
 
+        def use_dwg_filename_for_pdf():
+            """Populate PDF Filename from the source DWG filename stem instead of title-block data."""
+            _commit_active_pdf_name_edit()
+            items = list(tree.get_children())
+            if not items:
+                messagebox.showwarning("Use DWG Filename", "No PDF names are loaded yet.", parent=win)
+                return
+
+            applied = 0
+            filename_counts = {}
+            for iid in items:
+                row_info = rows.get(iid)
+                if row_info:
+                    dwg, _layout_name = row_info
+                    stem = _pdf_safe_stem(dwg.stem, "Drawing")
+                else:
+                    drawing_text = str(tree.set(iid, "drawing") or "").strip()
+                    stem = _pdf_safe_stem(Path(drawing_text).stem, "Drawing")
+                tree.set(iid, "pdf", stem)
+                filename_counts[stem.casefold()] = filename_counts.get(stem.casefold(), 0) + 1
+                applied += 1
+
+            duplicate_names = sum(1 for count in filename_counts.values() if count > 1)
+            if duplicate_names:
+                msg = (
+                    f"Applied source DWG filename to {applied} PDF row(s). "
+                    f"Warning: {duplicate_names} filename(s) are shared by multiple layout rows; "
+                    "edit those rows before Apply if separate PDFs must have unique names."
+                )
+                status.set(msg)
+                self._log(msg, "warn")
+            else:
+                msg = f"Applied source DWG filename to {applied} PDF row(s). Review before Apply."
+                status.set(msg)
+                self._log(msg, "ok")
+
         def read_dwg_drawing_numbers():
             """Read drawing numbers directly from AutoCAD using the plot-window-relative box."""
             _commit_active_pdf_name_edit()
             if not rows:
-                messagebox.showwarning("Opera Read DWG Nos.", "No drawing/layout rows are loaded yet.", parent=win)
+                messagebox.showwarning("Read DWG Data - Opera", "No drawing/layout rows are loaded yet.", parent=win)
                 return
             read_dwg_btn.configure(state="disabled")
+            run_reader_btn.configure(state="disabled")
             status.set("Reading drawing numbers directly from AutoCAD...")
 
             def worker():
-                # IMPORTANT: Opera Read DWG Nos. is a FORCE-REFRESH action.
+                # IMPORTANT: the Opera preset is a FORCE-REFRESH action.
                 # Do not trust values cached by an earlier plotting/fallback pass.
                 # Clear only the currently displayed DWG+Layout keys, then reread
                 # every layout directly from AutoCAD using the established reader.
@@ -21662,10 +23623,9 @@ class App(tk.Tk):
                     key = _drawing_number_cache_key(dwg, layout_name)
                     self.drawing_number_cache.pop(key, None)
                     by_dwg.setdefault(dwg, []).append(layout_name)
-                    self.after(0, lambda i=iid: tree.set(i, "detected", ""))
 
                 self._log(
-                    f"Opera Read DWG Nos.: cleared {scanned_count} current layout cache entr"
+                    f"Read DWG Data [Opera]: cleared {scanned_count} current layout cache entr"
                     f"{'y' if scanned_count == 1 else 'ies'}; forcing fresh AutoCAD read.",
                     "info",
                 )
@@ -21685,6 +23645,7 @@ class App(tk.Tk):
                         number = str(info.get("drawing_no") or "").strip()
                         if number:
                             info["cache_source"] = "opera_fresh_read"
+                            info["reader_preset"] = "Opera"
                             self.drawing_number_cache[key] = info
                         else:
                             # A miss is never kept as a permanent cache result.
@@ -21696,11 +23657,10 @@ class App(tk.Tk):
                         info = result.get(layout_name, {}) or {}
                         number = str(info.get("drawing_no") or "").strip()
                         if not number:
-                            self.after(0, lambda i=iid: tree.set(i, "detected", "<not found>"))
                             continue
                         pdf_stem = _tb_pdf_stem_from_info(info)
                         detected_count += 1
-                        self.after(0, lambda i=iid, n=number: tree.set(i, "detected", n))
+                        self.after(0, lambda i=iid: tree.set(i, "preset", "Opera"))
                         self.after(0, lambda i=iid, n=pdf_stem: tree.set(i, "pdf", _pdf_safe_stem(n, "Drawing")))
 
                 msg = (
@@ -21709,7 +23669,69 @@ class App(tk.Tk):
                     "Drawing number + two-digit append are combined in PDF Filename when both are found. Review before Apply."
                 )
                 self.after(0, status.set, msg)
-                self.after(0, lambda: read_dwg_btn.configure(state="normal"))
+                self.after(0, lambda: read_dwg_btn.configure(state="readonly"))
+                self.after(0, lambda: run_reader_btn.configure(state="normal"))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def read_dwg_external_preset(preset: Dict[str, Any]):
+            """Force-refresh current rows using an imported/persistent coordinate preset."""
+            _commit_active_pdf_name_edit()
+            preset_name = str(preset.get("preset_name") or "External").strip()
+            if not rows:
+                messagebox.showwarning(f"Read DWG Data - {preset_name}", "No drawing/layout rows are loaded yet.", parent=win)
+                return
+            read_dwg_btn.configure(state="disabled")
+            run_reader_btn.configure(state="disabled")
+            status.set(f"Reading DWG data with preset {preset_name}...")
+
+            def worker():
+                by_dwg: Dict[Path, List[str]] = {}
+                detected_count = 0
+                scanned_count = 0
+                for iid, (dwg, layout_name) in rows.items():
+                    if layout_name == "__MERGED__":
+                        continue
+                    scanned_count += 1
+                    self.drawing_number_cache.pop(_drawing_number_cache_key(dwg, layout_name), None)
+                    by_dwg.setdefault(dwg, []).append(layout_name)
+
+                for dwg, layout_names in by_dwg.items():
+                    self.after(0, status.set, f"{preset_name}: {dwg.name} ({len(layout_names)} layout(s))...")
+                    try:
+                        result = read_dwg_with_external_preset(dwg, layout_names, preset, self._log)
+                    except Exception as exc:
+                        self._log(f"DWG reader preset {preset_name} failed for {dwg.name}: {exc}", "error")
+                        continue
+                    for layout_name in layout_names:
+                        info = dict(result.get(layout_name, {}) or {})
+                        key = _drawing_number_cache_key(dwg, layout_name)
+                        number = str(info.get("drawing_no") or "").strip()
+                        if number:
+                            info["cache_source"] = f"external_preset:{preset_name}"
+                            info["reader_preset"] = preset_name
+                            self.drawing_number_cache[key] = info
+                        else:
+                            self.drawing_number_cache.pop(key, None)
+                    for iid, (row_dwg, layout_name) in rows.items():
+                        if row_dwg != dwg or layout_name == "__MERGED__":
+                            continue
+                        info = result.get(layout_name, {}) or {}
+                        number = str(info.get("drawing_no") or "").strip()
+                        if not number:
+                            continue
+                        detected_count += 1
+                        pdf_stem = _tb_pdf_stem_from_info(info)
+                        if preset_name.casefold() == "evl":
+                            self.after(0, lambda i=iid, inf=dict(info): _evl_pdf_row(i, inf))
+                        else:
+                            self.after(0, lambda i=iid, p=preset_name: tree.set(i, "preset", p))
+                            self.after(0, lambda i=iid, n=pdf_stem: tree.set(i, "pdf", _pdf_safe_stem(n, "Drawing")))
+
+                msg = f"Read DWG Data [{preset_name}] completed: detected {detected_count}/{scanned_count} layout(s)."
+                self.after(0, status.set, msg)
+                self.after(0, lambda: read_dwg_btn.configure(state="readonly"))
+                self.after(0, lambda: run_reader_btn.configure(state="normal"))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -21730,7 +23752,7 @@ class App(tk.Tk):
                     merged_default = self.pdf_rename_map.get(merged_key, dwg.stem)
                     iid = f"m{count}"; count += 1
                     rows[iid] = (dwg, "__MERGED__")
-                    self.after(0, lambda i=iid, d=dwg.name, n=merged_default: tree.insert("", "end", iid=i, values=(d, "[Merged PDF]", "", _pdf_safe_stem(n, dwg.stem))))
+                    self.after(0, lambda i=iid, d=dwg.name, n=merged_default: tree.insert("", "end", iid=i, values=(d, "[Merged PDF]", "", "", _pdf_safe_stem(n, dwg.stem))))
 
                 # Individual layout rows are always shown because AutoCAD plots
                 # each layout separately even when the final result is merged.
@@ -21744,13 +23766,32 @@ class App(tk.Tk):
                     rows[iid] = (dwg, layout_name)
                     cache_info = self.drawing_number_cache.get(_drawing_number_cache_key(dwg, layout_name), {})
                     cached_no = str(cache_info.get("drawing_no") or "").strip()
+                    cached_preset = str(cache_info.get("reader_preset") or "").strip()
                     cached_pdf_stem = _tb_pdf_stem_from_info(cache_info)
+                    evl = _evl_is_cache(cache_info)
+                    if evl:
+                        self.evl_pdf_append_map.setdefault(key, str(cache_info.get("append_value") or ""))
+                        self.evl_cad_append_map.setdefault(key, str(cache_info.get("append_value") or ""))
+                        cached_pdf_stem = _evl_stem(cached_no, self.evl_pdf_append_map[key], "PDF")
                     display_name = _pdf_safe_stem(cached_pdf_stem, "Drawing") if cached_no else _pdf_safe_stem(default, "Drawing")
-                    self.after(0, lambda i=iid, d=dwg.name, l=layout_name, det=cached_no, n=display_name: tree.insert("", "end", iid=i, values=(d, l, det, n)))
+                    if evl and self.pdf_rename_map.get(key):
+                        display_name = _pdf_safe_stem(
+                            _evl_upgrade_legacy_stem(
+                                self.pdf_rename_map[key], cached_no,
+                                self.evl_pdf_append_map[key], "PDF"
+                            ), "Drawing"
+                        )
+                    pdf_append = self.evl_pdf_append_map.get(key, "") if evl else ""
+                    def add_pdf_row(i=iid, d=dwg.name, l=layout_name, p=cached_preset, a=pdf_append, n=display_name):
+                        tree.insert("", "end", iid=i, values=(d, l, p, a, n))
+                        _update_evl_pdf_column_visibility()
+                    self.after(0, add_pdf_row)
             mode_text = "layout and merged PDF" if merge_mode else "layout PDF"
             self.after(0, status.set, f"{count} {mode_text} name(s) loaded. Double-click a PDF Filename cell to edit, or import/export a JSON name file.")
             self.after(0, save_btn.configure, {"state": "normal"})
-            self.after(0, read_dwg_btn.configure, {"state": "normal"})
+            self.after(0, use_filename_btn.configure, {"state": "normal"})
+            self.after(0, read_dwg_btn.configure, {"state": "readonly"})
+            self.after(0, run_reader_btn.configure, {"state": "normal"})
             self.after(0, export_txt_btn.configure, {"state": "normal"})
             self.after(0, import_txt_btn.configure, {"state": "normal"})
 
@@ -21776,7 +23817,15 @@ class App(tk.Tk):
                 # The merged PDF has no one-layout DWG counterpart.
                 if layout_name != "__MERGED__":
                     shared_key = _pdf_rename_key(dwg, layout_name)
-                    self.shared_layout_name_map[shared_key] = clean
+                    cached = self.drawing_number_cache.get(_drawing_number_cache_key(dwg, layout_name), {})
+                    if _evl_is_cache(cached):
+                        # EVL CAD output is independent and controlled in Layout Separator.
+                        try:
+                            self.evl_pdf_append_map[shared_key] = _evl_append(tree.set(iid, "pdf_append"))
+                        except ValueError:
+                            pass
+                    else:
+                        self.shared_layout_name_map[shared_key] = clean
             self.pdf_rename_map = new_map
             status.set(f"Applied {len(self.pdf_rename_map)} custom PDF filename(s).")
             self._log(f"PDF rename table applied: {len(self.pdf_rename_map)} custom name(s).", "ok")
@@ -21785,7 +23834,278 @@ class App(tk.Tk):
                 self.after(50, self._begin_convert)
 
         save_btn.configure(command=apply_names)
-        read_dwg_btn.configure(command=read_dwg_drawing_numbers)
+        use_filename_btn.configure(command=use_dwg_filename_for_pdf)
+        # Preset list. Selection is persistent and visible; reading occurs only
+        # when the separate Read DWG Data button is clicked.
+        def _update_reader_preset_status(_event=None):
+            preset = str(read_dwg_preset.get() or "Opera").strip() or "Opera"
+            if preset.casefold() in {"opera", "evl"}:
+                preset_type_var.set("Built-in")
+                try:
+                    delete_preset_btn.configure(state="disabled")
+                except Exception:
+                    pass
+            elif preset.casefold() in self.external_dwg_reader_presets:
+                preset_type_var.set("External")
+                try:
+                    delete_preset_btn.configure(state="normal")
+                except Exception:
+                    pass
+            else:
+                preset_type_var.set("Missing")
+                try:
+                    delete_preset_btn.configure(state="disabled")
+                except Exception:
+                    pass
+
+            _update_evl_pdf_column_visibility()
+            # Save immediately after a user selection, even if the application
+            # later exits without using the main window's normal Close button.
+            if _event is not None:
+                self._save_prefs()
+
+        def _add_reader_preset():
+            """Create and persist one external DWG reader preset from a compact themed form."""
+            dlg = tk.Toplevel(win)
+            dlg.title("Add DWG Reader Preset")
+            dlg.configure(bg=COLORS["bg"])
+            dlg.transient(win)
+            dlg.resizable(False, False)
+            try:
+                dlg.grab_set()
+            except Exception:
+                pass
+
+            body = tk.Frame(dlg, bg=COLORS["bg"], padx=14, pady=12)
+            body.pack(fill="both", expand=True)
+            tk.Label(
+                body, text="Add DWG Reader Preset", bg=COLORS["bg"], fg=COLORS["text"],
+                font=("Segoe UI", 11, "bold"), anchor="w"
+            ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 3))
+            tk.Label(
+                body, text="Enter each box as x1, y1, x2, y2. Fallback boxes are optional.",
+                bg=COLORS["bg"], fg=COLORS["subtext"], font=("Segoe UI", 8), anchor="w"
+            ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+
+            fields = [
+                ("Preset Name", "preset_name", ""),
+                ("Drawing No. Box", "drawing_no_box", ""),
+                ("Append Box", "append_box", ""),
+                ("Drawing Title Box", "drawing_title_box", ""),
+                ("Fallback Drawing No.", "fallback_drawing_no_box", ""),
+                ("Fallback Append", "fallback_append_box", ""),
+                ("Fallback Drawing Title", "fallback_drawing_title_box", ""),
+            ]
+            vars_map = {}
+            for r, (label_text, key_name, initial) in enumerate(fields, start=2):
+                tk.Label(
+                    body, text=label_text, bg=COLORS["bg"], fg=COLORS["subtext"],
+                    font=("Segoe UI", 9), anchor="e", width=22
+                ).grid(row=r, column=0, sticky="e", padx=(0, 8), pady=3)
+                var = tk.StringVar(value=initial)
+                vars_map[key_name] = var
+                ent = tk.Entry(
+                    body, textvariable=var, width=42, bg=COLORS["field_bg"], fg=COLORS["field_fg"],
+                    insertbackground=COLORS["field_fg"], relief="flat", font=("Segoe UI", 9)
+                )
+                ent.grid(row=r, column=1, sticky="ew", pady=3, ipady=3)
+                if key_name == "preset_name":
+                    ent.focus_set()
+
+            excl_row = 2 + len(fields)
+            tk.Label(
+                body, text="Excluded Drawing Nos.", bg=COLORS["bg"], fg=COLORS["subtext"],
+                font=("Segoe UI", 9), anchor="ne", width=22
+            ).grid(row=excl_row, column=0, sticky="ne", padx=(0, 8), pady=3)
+            exclusions = tk.Text(
+                body, width=42, height=4, bg=COLORS["field_bg"], fg=COLORS["field_fg"],
+                insertbackground=COLORS["field_fg"], relief="flat", font=("Segoe UI", 9), wrap="none"
+            )
+            exclusions.grid(row=excl_row, column=1, sticky="ew", pady=3)
+            tk.Label(
+                body, text="One excluded drawing number per line (optional).", bg=COLORS["bg"],
+                fg=COLORS["subtext"], font=("Segoe UI", 8), anchor="w"
+            ).grid(row=excl_row + 1, column=1, sticky="w", pady=(0, 8))
+
+            def parse_box(text, label, required=False):
+                raw = str(text or "").strip()
+                if not raw:
+                    if required:
+                        raise ValueError(f"{label} is required.")
+                    return None
+                parts = [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+                if len(parts) != 4:
+                    raise ValueError(f"{label} must contain exactly 4 numbers: x1, y1, x2, y2.")
+                try:
+                    vals = [float(x) for x in parts]
+                except Exception:
+                    raise ValueError(f"{label} contains an invalid number.")
+                if vals[2] <= vals[0] or vals[3] <= vals[1]:
+                    raise ValueError(f"{label} must have x2>x1 and y2>y1.")
+                return vals
+
+            def save_new_preset():
+                name = vars_map["preset_name"].get().strip()
+                if not name:
+                    messagebox.showerror("Add Preset", "Preset Name is required.", parent=dlg)
+                    return
+                if name.casefold() in {"opera", "evl"}:
+                    messagebox.showerror(
+                        "Add Preset",
+                        "Opera and EVL are protected built-in presets. Use a different name.",
+                        parent=dlg,
+                    )
+                    return
+                try:
+                    preset = {
+                        "preset_name": name,
+                        "type": "external",
+                        "drawing_no_box": parse_box(vars_map["drawing_no_box"].get(), "Drawing No. Box", True),
+                    }
+                    for label_text, key_name in (
+                        ("Append Box", "append_box"),
+                        ("Drawing Title Box", "drawing_title_box"),
+                        ("Fallback Drawing No.", "fallback_drawing_no_box"),
+                        ("Fallback Append", "fallback_append_box"),
+                        ("Fallback Drawing Title", "fallback_drawing_title_box"),
+                    ):
+                        val = parse_box(vars_map[key_name].get(), label_text, False)
+                        if val is not None:
+                            preset[key_name] = val
+                    excluded = [line.strip() for line in exclusions.get("1.0", "end").splitlines() if line.strip()]
+                    if excluded:
+                        preset["excluded_drawing_numbers"] = excluded
+                    normalized = _normalize_external_reader_preset(preset)
+                    if not normalized:
+                        raise ValueError("Preset could not be normalized. Check the Drawing No. Box and preset name.")
+                except ValueError as exc:
+                    messagebox.showerror("Add Preset", str(exc), parent=dlg)
+                    return
+
+                key = name.casefold()
+                if key in self.external_dwg_reader_presets:
+                    if not messagebox.askyesno(
+                        "Add Preset",
+                        f"External preset '{name}' already exists. Replace it?",
+                        parent=dlg,
+                    ):
+                        return
+                previous = self.external_dwg_reader_presets.get(key)
+                self.external_dwg_reader_presets[key] = normalized
+                try:
+                    preset_store = _save_external_reader_presets(self.external_dwg_reader_presets)
+                except Exception as exc:
+                    if previous is None:
+                        self.external_dwg_reader_presets.pop(key, None)
+                    else:
+                        self.external_dwg_reader_presets[key] = previous
+                    messagebox.showerror("Add Preset", f"Could not save preset:\n{exc}", parent=dlg)
+                    return
+
+                preset_names = _reader_preset_names(self.external_dwg_reader_presets)
+                read_dwg_btn.configure(values=tuple(preset_names))
+                read_dwg_preset.set(normalized["preset_name"])
+                _update_reader_preset_status()
+                self._save_prefs()
+                status.set(f"Added reader preset: {normalized['preset_name']}")
+                self._log(f"Saved external DWG reader preset '{normalized['preset_name']}' to {preset_store}", "ok")
+                dlg.destroy()
+
+            buttons = tk.Frame(body, bg=COLORS["bg"])
+            buttons.grid(row=excl_row + 2, column=0, columnspan=2, sticky="e", pady=(8, 0))
+            ttk.Button(buttons, text="Cancel", command=dlg.destroy, width=10).pack(side="left", padx=(0, 7))
+            ttk.Button(buttons, text="Save Preset", command=save_new_preset, style="Accent.TButton", width=12).pack(side="left")
+
+            dlg.update_idletasks()
+            try:
+                x = win.winfo_rootx() + max(20, (win.winfo_width() - dlg.winfo_reqwidth()) // 2)
+                y = win.winfo_rooty() + max(20, (win.winfo_height() - dlg.winfo_reqheight()) // 2)
+                dlg.geometry(f"+{x}+{y}")
+            except Exception:
+                pass
+
+        def _delete_selected_reader_preset():
+            preset = str(read_dwg_preset.get() or "Opera").strip() or "Opera"
+            key = preset.casefold()
+            if key in {"opera", "evl"}:
+                messagebox.showinfo(
+                    "Delete Preset",
+                    "Opera and EVL are protected built-in presets and cannot be deleted.",
+                    parent=win,
+                )
+                return
+            if key not in self.external_dwg_reader_presets:
+                messagebox.showwarning(
+                    "Delete Preset",
+                    f"Reader preset '{preset}' is not installed.",
+                    parent=win,
+                )
+                _update_reader_preset_status()
+                return
+            if not messagebox.askyesno(
+                "Delete Preset",
+                f"Delete external reader preset '{preset}'?\n\n"
+                "The preset will be removed from this app and from the saved preset store. "
+                "Existing records that reference it will remain and will be shown as missing.",
+                parent=win,
+            ):
+                return
+            removed = self.external_dwg_reader_presets.pop(key, None)
+            if not removed:
+                return
+            try:
+                preset_store = _save_external_reader_presets(self.external_dwg_reader_presets)
+            except Exception as exc:
+                # Put it back if persistence failed, so the in-memory and saved state do not diverge.
+                self.external_dwg_reader_presets[key] = removed
+                messagebox.showerror(
+                    "Delete Preset",
+                    f"Could not save the preset deletion:\n{exc}",
+                    parent=win,
+                )
+                self._log(f"Could not delete DWG reader preset '{preset}': {exc}", "error")
+                return
+
+            preset_names = _reader_preset_names(self.external_dwg_reader_presets)
+            read_dwg_btn.configure(values=tuple(preset_names))
+            read_dwg_preset.set("Opera")
+            _update_reader_preset_status()
+            self._save_prefs()
+
+            # Preserve row metadata; only mark references to the deleted preset as missing.
+            for iid in tree.get_children():
+                shown = str(tree.set(iid, "preset") or "").strip()
+                if shown.casefold() in {key, f"{key} (missing)"}:
+                    tree.set(iid, "preset", f"{preset} (missing)")
+
+            status.set(f"Deleted reader preset: {preset}")
+            self._log(f"Deleted external DWG reader preset '{preset}' from {preset_store}", "ok")
+
+        def _run_selected_dwg_reader():
+            preset = str(read_dwg_preset.get() or "Opera").strip() or "Opera"
+            # Persist the preset actually used by Read DWG Data as well.
+            self._save_prefs()
+            if preset.casefold() == "opera":
+                read_dwg_drawing_numbers()
+                return
+            external = (dict(EVL_READER_PRESET) if preset.casefold() == "evl"
+                        else self.external_dwg_reader_presets.get(preset.casefold()))
+            if external:
+                read_dwg_external_preset(external)
+                return
+            messagebox.showwarning(
+                "Read DWG Data",
+                f"Reader preset '{preset}' is not installed.",
+                parent=win,
+            )
+
+        read_dwg_btn.bind("<<ComboboxSelected>>", _update_reader_preset_status)
+        # Set the correct built-in/external label and EVL column on first open,
+        # without requiring the user to change the selection once.
+        _update_reader_preset_status()
+        run_reader_btn.configure(command=_run_selected_dwg_reader)
+        add_preset_btn.configure(command=_add_reader_preset)
+        delete_preset_btn.configure(command=_delete_selected_reader_preset)
         export_txt_btn.configure(command=export_pdf_names_json)
         import_txt_btn.configure(command=import_pdf_names_json)
         threading.Thread(target=scan_worker, daemon=True).start()
@@ -21795,30 +24115,192 @@ class App(tk.Tk):
             drawing = tree.set(iid, "drawing")
             layout_name = tree.set(iid, "layout")
             stem = Path(drawing).stem if layout_name == "[Merged PDF]" else f"{Path(drawing).stem}__{safe_layout_name(layout_name)}"
-            tree.set(iid, "detected", "")
             tree.set(iid, "pdf", stem)
+
+
+    def _open_layout_manager(self):
+        """Open a compact themed entry point for layout DWG tools."""
+        if self.running:
+            messagebox.showwarning("Busy", "Finish the current conversion before using Layout Manager.")
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Layout Manager")
+        win.geometry("360x178")
+        win.resizable(False, False)
+        win.configure(bg=COLORS["bg"])
+        win.transient(self)
+        win.grab_set()
+
+        panel = tk.Frame(
+            win,
+            bg=COLORS["card3"],
+            highlightthickness=1,
+            highlightbackground=COLORS["stroke"],
+            padx=16,
+            pady=14,
+        )
+        panel.pack(fill="both", expand=True, padx=14, pady=14)
+
+        label(panel, "Layout Manager", size=14, weight="bold").pack(anchor="w")
+        sublabel(panel, "Separate layouts or combine them into one DWG.", 9).pack(anchor="w", pady=(3, 12))
+
+        buttons = tk.Frame(panel, bg=COLORS["card3"])
+        buttons.pack(fill="x")
+        buttons.columnconfigure(0, weight=1)
+        buttons.columnconfigure(1, weight=1)
+
+        def open_separator():
+            win.destroy()
+            self._open_layout_separator()
+
+        def open_combiner():
+            win.destroy()
+            self._use_layout_setup()
+
+        ttk.Button(buttons, text="Layout Separator", command=open_separator).grid(
+            row=0, column=0, sticky="ew", padx=(0, 5), ipady=2
+        )
+        ttk.Button(buttons, text="Layout Combiner", command=open_combiner).grid(
+            row=0, column=1, sticky="ew", padx=(5, 0), ipady=2
+        )
+
+        ttk.Button(panel, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
+
+        win.update_idletasks()
+        try:
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_width()) // 2)
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_height()) // 2)
+            win.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+    def _use_layout_setup(self):
+        """Import layouts from one or more source DWGs into one chosen target DWG."""
+        if self.running:
+            messagebox.showwarning("Busy", "Finish the current conversion before using Layout Combiner.")
+            return
+
+        target = filedialog.askopenfilename(
+            title="Layout Combiner - Choose target DWG",
+            filetypes=[("AutoCAD drawing", "*.dwg")],
+        )
+        if not target:
+            return
+        target_path = Path(target)
+
+        sources = filedialog.askopenfilenames(
+            title="Layout Combiner - Choose source DWG(s) whose layouts will be added",
+            filetypes=[("AutoCAD drawing", "*.dwg")],
+        )
+        if not sources:
+            return
+        source_paths = [Path(x) for x in sources if Path(x).resolve() != target_path.resolve()]
+        if not source_paths:
+            messagebox.showwarning(
+                "Layout Combiner",
+                "No source DWG remains after excluding the chosen target DWG.",
+                parent=self,
+            )
+            return
+
+        # Inspect up front so the user can see exactly what will be changed.
+        source_summary = []
+        total_layouts = 0
+        for src in source_paths:
+            try:
+                names = inspect_dwg_layouts(src)
+                total_layouts += len(names)
+                source_summary.append(f"{src.name}: {len(names)} layout(s)")
+            except Exception as exc:
+                source_summary.append(f"{src.name}: inspection failed ({exc})")
+
+        preview = (
+            f"Target DWG:\n{target_path.name}\n\n"
+            f"Source DWGs: {len(source_paths)}\n"
+            + "\n".join(source_summary[:10])
+        )
+        if len(source_summary) > 10:
+            preview += f"\n... and {len(source_summary) - 10} more source DWG(s)"
+        preview += (
+            f"\n\nLayouts found: {total_layouts}\n\n"
+            "All paper-space layouts from the source DWG(s) will be added to the target.\n"
+            "Model Space is not copied. Existing target layout names are skipped.\n\n"
+            "The target DWG will be saved in place. Continue?"
+        )
+        if not messagebox.askyesno("Layout Combiner", preview, parent=self):
+            return
+
+        self._log(f"Layout Combiner target: {target_path.name}", "info")
+        self._log(f"Layout Combiner sources: {len(source_paths)} DWG(s)", "info")
+        self._log("Importing paper-space layouts into the target DWG; Model Space is unchanged.", "muted")
+
+        def worker():
+            try:
+                result = combine_layouts_into_target_dwg(target_path, source_paths, self._log)
+                imported = result.get("imported", [])
+                skipped = result.get("skipped", [])
+                failed = result.get("failed", [])
+
+                def finish_ok():
+                    msg = (
+                        f"Target DWG updated.\n\n"
+                        f"Added layouts: {len(imported)}\n"
+                        f"Skipped existing names: {len(skipped)}\n"
+                        f"Failed: {len(failed)}\n\n"
+                        f"Target:\n{target_path}"
+                    )
+                    messagebox.showinfo("Layout Combiner", msg, parent=self)
+                self.after(0, finish_ok)
+            except Exception as exc:
+                self._log(f"Layout Combiner failed: {exc}", "error")
+                self.after(
+                    0,
+                    lambda: messagebox.showerror(
+                        "Layout Combiner",
+                        f"Could not combine layouts.\n\n{exc}",
+                        parent=self,
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _open_layout_separator(self):
         if self.running:
             messagebox.showwarning("Busy", "Finish the current conversion before using Layout Separator.")
             return
-        source = filedialog.askopenfilename(title="Select source DWG", filetypes=[("AutoCAD drawing", "*.dwg")])
-        if not source:
+
+        sources = filedialog.askopenfilenames(
+            title="Layout Separator - Select source DWG(s)",
+            filetypes=[("AutoCAD drawing", "*.dwg")],
+        )
+        if not sources:
             return
-        source_path = Path(source)
-        try:
-            layouts = inspect_dwg_layouts(source_path)
-        except Exception as exc:
-            messagebox.showerror("Layout Separator", str(exc))
-            return
-        if not layouts:
-            messagebox.showwarning("Layout Separator", "No paper-space layouts were found.")
+        source_paths = [Path(x) for x in sources]
+
+        source_layouts = []
+        inspect_errors = []
+        for source_path in source_paths:
+            try:
+                layouts = inspect_dwg_layouts(source_path)
+            except Exception as exc:
+                inspect_errors.append((source_path, str(exc)))
+                self._log(f"Layout Separator could not inspect {source_path.name}: {exc}", "error")
+                continue
+            for layout_name in layouts:
+                source_layouts.append((source_path, layout_name))
+
+        if not source_layouts:
+            detail = ""
+            if inspect_errors:
+                detail = "\n\n" + "\n".join(f"{p.name}: {e}" for p, e in inspect_errors[:5])
+            messagebox.showwarning("Layout Separator", "No paper-space layouts were found." + detail)
             return
 
         win = tk.Toplevel(self)
         win.title("Layout Separator and Rename")
-        win.geometry("930x620")
-        win.minsize(760, 500)
+        win.geometry("1080x650")
+        win.minsize(860, 520)
         win.configure(bg=COLORS["bg"])
         win.transient(self)
         win.grab_set()
@@ -21826,13 +24308,23 @@ class App(tk.Tk):
         top = tk.Frame(win, bg=COLORS["bg"], padx=18, pady=16)
         top.pack(fill="x")
         label(top, "Layout Separator and Rename", size=18, weight="bold").pack(anchor="w")
-        sublabel(top, f"Source: {source_path.name}", 9).pack(anchor="w", pady=(4, 0))
-        sublabel(top, "The Layout column shows the original AutoCAD tab name. Edit the DWG filename only; the .dwg extension is applied automatically and is not shown.", 9).pack(anchor="w", pady=(3, 0))
-        sublabel(top, "Names entered here are reused by PDF plotting for the same DWG and layout.", 9).pack(anchor="w", pady=(3, 0))
+        if len(source_paths) == 1:
+            source_desc = f"Source: {source_paths[0].name}"
+        else:
+            source_desc = f"Sources: {len(source_paths)} DWG files | {len(source_layouts)} paper-space layouts"
+        sublabel(top, source_desc, 9).pack(anchor="w", pady=(4, 0))
+        sublabel(top, "Edit the complete DWG filename; the .dwg extension is added automatically.", 9).pack(anchor="w", pady=(3, 0))
 
         opts = tk.Frame(win, bg=COLORS["card3"], padx=14, pady=10)
         opts.pack(fill="x", padx=18, pady=(0, 10))
-        out_var = tk.StringVar(value=str(source_path.parent / f"{source_path.stem} - Separated Layouts"))
+        if len(source_paths) == 1:
+            default_out = source_paths[0].parent / f"{source_paths[0].stem} - Separated Layouts"
+        else:
+            common_parent = source_paths[0].parent
+            if any(p.parent != common_parent for p in source_paths[1:]):
+                common_parent = Path(self.output_folder.get()) if self.output_folder.get() else source_paths[0].parent
+            default_out = common_parent / "Separated Layouts"
+        out_var = tk.StringVar(value=str(default_out))
         overwrite_var = tk.BooleanVar(value=False)
         sublabel(opts, "Output folder").grid(row=0, column=0, sticky="w")
         out_entry = make_entry(opts, out_var, width=70)
@@ -21843,49 +24335,132 @@ class App(tk.Tk):
 
         table_frame = tk.Frame(win, bg=COLORS["bg"], padx=18)
         table_frame.pack(fill="both", expand=True)
-        cols = ("use", "layout", "dwg", "status")
+        cols = ("use", "drawing", "layout", "dwg", "status", "cad_append")
         tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
-        for col, text, width in [("use", "Use", 55), ("layout", "Original Layout Name", 240), ("dwg", "DWG Filename", 420), ("status", "Status", 150)]:
-            tree.heading(col, text=text)
-            tree.column(col, width=width, anchor="w", stretch=col not in {"use", "status"})
+        tree.configure(displaycolumns=("use", "drawing", "layout", "dwg", "status"))
+        specs = [
+            ("use", "Use", 52, "center", False),
+            ("drawing", "Drawing", 190, "center", True),
+            ("layout", "Original Layout Name", 185, "center", True),
+            ("dwg", "DWG Filename", 380, "center", True),
+            ("status", "Status", 115, "center", False),
+            ("cad_append", "", 110, "center", False),
+        ]
+        for col, text, width, anchor, stretch in specs:
+            tree.heading(col, text=text, anchor="center")
+            tree.column(col, width=width, minwidth=50, anchor=anchor, stretch=stretch)
         ybar = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview, style="Dark.Vertical.TScrollbar")
         tree.configure(yscrollcommand=ybar.set)
         tree.pack(side="left", fill="both", expand=True)
         ybar.pack(side="right", fill="y")
-        for index, layout_name in enumerate(layouts, 1):
+
+        iid_to_source = {}
+        evl_rows = set()
+        for index, (source_path, layout_name) in enumerate(source_layouts, 1):
             shared_key = _pdf_rename_key(source_path, layout_name)
+            cache = self.drawing_number_cache.get(_drawing_number_cache_key(source_path, layout_name), {})
+            is_evl = _evl_is_cache(cache)
+            cad_append = ""
             base = self.shared_layout_name_map.get(shared_key) or f"{source_path.stem} - {layout_name}"
-            tree.insert("", "end", iid=str(index), values=("Yes", layout_name, base, "Ready"))
+            iid = str(index)
+            iid_to_source[iid] = source_path
+            if is_evl:
+                evl_rows.add(iid)
+                cad_append = self.evl_cad_append_map.setdefault(
+                    shared_key, str(cache.get("append_value") or "")
+                )
+                detected = str(cache.get("drawing_no") or "").strip()
+                base = self.evl_cad_name_map.get(shared_key) or (
+                    _evl_stem(detected, cad_append, "CAD") if detected else base
+                )
+                if detected:
+                    base = _evl_upgrade_legacy_stem(base, detected, cad_append, "CAD")
+            tree.insert("", "end", iid=iid, values=("Yes", source_path.stem, layout_name, base, "Ready", cad_append))
+
+        # EVL CAD append data remains in the hidden Treeview column for
+        # naming/import/export, but users edit the full DWG Filename instead.
+        tree.configure(displaycolumns=("use", "drawing", "layout", "dwg", "status"))
+
+        active_editor: Dict[str, Any] = {"save": None}
+
+        def _update_separator_name(iid: str, name: str):
+            source_path = iid_to_source[iid]
+            layout_name = tree.set(iid, "layout")
+            key = _pdf_rename_key(source_path, layout_name)
+            clean = _layout_sep_display_stem(name, ".dwg") or "Layout"
+            tree.set(iid, "dwg", clean)
+            if iid in evl_rows:
+                self.evl_cad_name_map[key] = clean
+            else:
+                self.shared_layout_name_map[key] = clean
 
         def edit_cell(event):
             region = tree.identify("region", event.x, event.y)
-            if region != "cell": return
-            row = tree.identify_row(event.y); col_id = tree.identify_column(event.x)
-            if not row: return
-            col_index = int(col_id[1:]) - 1
-            if col_index == 0:
-                vals = list(tree.item(row, "values")); vals[0] = "No" if vals[0] == "Yes" else "Yes"; tree.item(row, values=vals); return
-            if col_index != 2: return
+            if region != "cell":
+                return
+            row = tree.identify_row(event.y)
+            col_id = tree.identify_column(event.x)
+            if not row:
+                return
+            display = tuple(tree["displaycolumns"])
+            visible_index = int(col_id[1:]) - 1
+            if visible_index < 0 or visible_index >= len(display):
+                return
+            column = display[visible_index]
+            if column == "use":
+                tree.set(row, "use", "No" if tree.set(row, "use") == "Yes" else "Yes")
+                return
+            if column not in {"dwg", "cad_append"}:
+                return
+            if column == "cad_append" and row not in evl_rows:
+                return
             x, y, w, h = tree.bbox(row, col_id)
-            vals = list(tree.item(row, "values"))
-            entry = tk.Entry(tree, bg=COLORS["field_bg"], fg=COLORS["field_fg"], insertbackground=COLORS["field_fg"])
-            extension = ".dwg"
-            entry.insert(0, _layout_sep_display_stem(vals[col_index], extension))
-            entry.select_range(0, "end"); entry.focus_set(); entry.place(x=x, y=y, width=w, height=h)
+            entry = tk.Entry(tree, bg=COLORS["field_bg"], fg=COLORS["field_fg"], insertbackground=COLORS["field_fg"], justify="center")
+            old = tree.set(row, column)
+            entry.insert(0, _layout_sep_display_stem(old, ".dwg") if column == "dwg" else old)
+            entry.select_range(0, "end")
+            entry.focus_set()
+            entry.place(x=x, y=y, width=w, height=h)
+
             def save(_e=None):
-                # Store only the stem in the table. The output extension is fixed by the column.
-                vals[col_index] = _layout_sep_display_stem(entry.get().strip(), extension) or "Layout"
-                tree.item(row, values=vals)
-                # Make this name immediately available to the PDF naming side for
-                # the same source DWG and original layout.
-                self.shared_layout_name_map[_pdf_rename_key(source_path, vals[1])] = vals[col_index]
+                if not entry.winfo_exists():
+                    return
+                try:
+                    value = (_evl_append(entry.get()) if column == "cad_append"
+                             else (_layout_sep_display_stem(entry.get().strip(), ".dwg") or "Layout"))
+                except ValueError as exc:
+                    messagebox.showerror("EVL CAD Append", str(exc), parent=win)
+                    entry.focus_set()
+                    return
+                tree.set(row, column, value)
+                if column == "dwg":
+                    _update_separator_name(row, value)
+                elif column == "cad_append":
+                    source_path = iid_to_source[row]
+                    layout_name = tree.set(row, "layout")
+                    key = _pdf_rename_key(source_path, layout_name)
+                    self.evl_cad_append_map[key] = value
+                    info = self.drawing_number_cache.get(_drawing_number_cache_key(source_path, layout_name), {})
+                    number = str(info.get("drawing_no") or "").strip()
+                    if number:
+                        _update_separator_name(row, _evl_stem(number, value, "CAD"))
+                active_editor["save"] = None
                 entry.destroy()
-            entry.bind("<Return>", save); entry.bind("<FocusOut>", save); entry.bind("<Escape>", lambda _e: entry.destroy())
+
+            def cancel(_e=None):
+                active_editor["save"] = None
+                if entry.winfo_exists():
+                    entry.destroy()
+
+            active_editor["save"] = save
+            entry.bind("<Return>", save)
+            entry.bind("<FocusOut>", save)
+            entry.bind("<Escape>", cancel)
         tree.bind("<Double-1>", edit_cell)
 
         bottom = tk.Frame(win, bg=COLORS["bg"], padx=18, pady=14)
         bottom.pack(fill="x")
-        status = tk.StringVar(value=f"{len(layouts)} layouts loaded")
+        status = tk.StringVar(value=f"Ready - {len(source_paths)} DWG(s), {len(source_layouts)} layout(s)")
         tk.Label(bottom, textvariable=status, bg=COLORS["bg"], fg=COLORS["subtext"], font=("Segoe UI", 9)).pack(side="left")
         run_btn = ttk.Button(bottom, text="Generate Separate DWGs", style="Accent.TButton")
         run_btn.pack(side="right")
@@ -21906,18 +24481,24 @@ class App(tk.Tk):
                     rows = data
                     fmt = ""
                 elif isinstance(data, dict):
-                    rows = data.get("rows")
+                    rows = data.get("records")
+                    if not isinstance(rows, list):
+                        rows = data.get("rows")
                     fmt = str(data.get("format") or "").strip()
                 else:
                     rows = None
                     fmt = ""
                 if not isinstance(rows, list):
-                    raise ValueError("JSON does not contain a valid rows list.")
+                    raise ValueError("JSON does not contain a valid records/rows list.")
 
                 is_bbs = fmt.casefold() == "bbs transformer rename".casefold()
-                source_stem = source_path.stem.casefold()
-                by_layout = {}
-                duplicates = set()
+                # Exact Drawing + Layout names always win. Layout-only records are
+                # used only when that layout exists exactly once in the selected batch.
+                exact = {}
+                exact_paths = {}
+                ambiguous_exact = set()
+                layout_only = {}
+                layout_only_dupes = set()
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
@@ -21927,51 +24508,119 @@ class App(tk.Tk):
                     drawing_raw = row.get("Drawing", row.get("drawing"))
                     drawing = "" if drawing_raw is None else str(drawing_raw).strip()
                     null_drawing = drawing.casefold() in {"", "none", "null", "null_bbs_source"}
-                    # Normal CAD Plot Center JSON must belong to this source DWG.
-                    # BBS Transformer null_bbs_source rows intentionally match by Layout only.
-                    if not (is_bbs and null_drawing):
-                        if drawing and Path(drawing).stem.casefold() != source_stem:
-                            continue
-                    pdf_name = str(row.get("PDF Filename") or row.get("pdf_filename") or "").strip()
-                    detected = str(row.get("Detected Drawing No") or row.get("detected_drawing_no") or "").strip()
+                    pdf_name = str(
+                        row.get("pdf_file_name") or row.get("PDF Filename") or
+                        row.get("pdf_filename") or row.get("file_name") or ""
+                    ).strip()
+                    detected = str(row.get("Detected Drawing No") or row.get("detected_drawing_no") or row.get("drawing_no") or "").strip()
                     append = str(row.get("Append") or row.get("append") or "").strip()
+                    preset = str(row.get("reader_preset") or row.get("Reader Preset") or "").casefold()
                     if not pdf_name and detected:
-                        pdf_name = detected
-                        if append and not pdf_name.casefold().endswith(("-" + append).casefold()):
-                            pdf_name = f"{pdf_name}-{append}"
-                    if not pdf_name:
+                        pdf_name = (_evl_stem(detected, append, "PDF") if preset == "evl"
+                                    else _tb_pdf_stem_from_info({"drawing_no": detected, "append_value": append}))
+                    if not pdf_name and not row.get("cad_file_name"):
                         continue
-                    pdf_name = Path(pdf_name).stem
-                    key = layout.casefold()
-                    if key in by_layout:
-                        duplicates.add(key)
+                    row = dict(row)
+                    row["_import_pdf_name"] = Path(pdf_name).stem if pdf_name else ""
+                    row["_import_is_evl"] = preset == "evl"
+                    lk = layout.casefold()
+                    if null_drawing:
+                        if lk in layout_only:
+                            layout_only_dupes.add(lk)
+                        else:
+                            layout_only[lk] = row
                     else:
-                        by_layout[key] = pdf_name
+                        dk = (Path(drawing).stem.casefold(), lk)
+                        if dk in exact:
+                            ambiguous_exact.add(dk)
+                        else:
+                            exact[dk] = row
+                        full_path = _exchange_path_key(row.get("drawing_full_path") or row.get("dwg_path") or "")
+                        if full_path:
+                            exact_paths[(full_path, lk)] = row
+
+                # Determine which selected layout names are unique across the batch.
+                selected_layout_counts = {}
+                for iid in tree.get_children():
+                    vals = tree.item(iid, "values")
+                    lk = str(vals[2]).strip().casefold()
+                    selected_layout_counts[lk] = selected_layout_counts.get(lk, 0) + 1
 
                 applied = 0
                 skipped_ambiguous = 0
                 for iid in tree.get_children():
                     vals = list(tree.item(iid, "values"))
-                    layout_name = str(vals[1]).strip()
-                    key = layout_name.casefold()
-                    if key in duplicates:
-                        skipped_ambiguous += 1
+                    source_path = iid_to_source[iid]
+                    layout_name = str(vals[2]).strip()
+                    lk = layout_name.casefold()
+                    record = exact_paths.get((_exchange_path_key(source_path), lk))
+                    if record is None:
+                        source_key = (source_path.stem.casefold(), lk)
+                        if source_key not in ambiguous_exact:
+                            record = exact.get(source_key)
+                        else:
+                            skipped_ambiguous += 1
+                    if record is None and lk in layout_only and lk not in layout_only_dupes:
+                        if selected_layout_counts.get(lk, 0) == 1:
+                            record = layout_only[lk]
+                        else:
+                            skipped_ambiguous += 1
+                    if record is None:
                         continue
-                    new_name = by_layout.get(key)
+                    key = _pdf_rename_key(source_path, layout_name)
+                    cache_key = _drawing_number_cache_key(source_path, layout_name)
+                    cached = dict(self.drawing_number_cache.get(cache_key, {}) or {})
+                    record_evl = bool(record.get("_import_is_evl"))
+                    record_no = str(record.get("drawing_no") or record.get("Detected Drawing No") or "").strip()
+                    if record_evl:
+                        if record_no:
+                            cached["drawing_no"] = record_no
+                        cached["reader_preset"] = "EVL"
+                        append = str(record.get("append", record.get("Append", "")) or "").strip()
+                        if append:
+                            cached["append_value"] = append
+                        self.drawing_number_cache[cache_key] = cached
+                        evl_rows.add(iid)
+                        cad_name_from_record = str(record.get("cad_file_name") or record.get("CAD Filename") or "")
+                        cad_tag_append = _evl_tagged_append(cad_name_from_record, "CAD")
+                        append_value = (
+                            cad_tag_append if cad_tag_append is not None else
+                            record.get("cad_append", record.get("CAD[Append]", record.get("CAD [Append]", append)))
+                        )
+                        try:
+                            append_value = _evl_append(append_value)
+                        except ValueError:
+                            append_value = _evl_append(append)
+                        self.evl_cad_append_map[key] = append_value
+                        tree.set(iid, "cad_append", append_value)
+                        # Imported CAD append metadata is retained but not shown.
+                    else:
+                        append_value = ""
+                    new_name = str(record.get("cad_file_name") or record.get("CAD Filename") or "").strip() if (record_evl or iid in evl_rows) else ""
+                    if not new_name and (record_evl or iid in evl_rows):
+                        number = record_no or str(cached.get("drawing_no") or "").strip()
+                        if number:
+                            new_name = _evl_stem(number, self.evl_cad_append_map.get(key, str(cached.get("append_value") or "")), "CAD")
+                    if not new_name and not (record_evl or iid in evl_rows):
+                        # Keep the original legacy behavior for non-EVL presets.
+                        # EVL separator must never borrow pdf_file_name; when
+                        # cad_file_name is absent it keeps its CAD default.
+                        new_name = str(record.get("_import_pdf_name") or "").strip()
                     if not new_name:
                         continue
-                    clean = _layout_sep_display_stem(new_name, ".dwg") or "Layout"
-                    vals[2] = clean
-                    tree.item(iid, values=vals)
-                    self.shared_layout_name_map[_pdf_rename_key(source_path, layout_name)] = clean
+                    if record_evl or iid in evl_rows:
+                        number = record_no or str(cached.get("drawing_no") or "").strip()
+                        cad_suffix = self.evl_cad_append_map.get(key, str(cached.get("append_value") or ""))
+                        new_name = _evl_upgrade_legacy_stem(new_name, number, cad_suffix, "CAD")
+                    _update_separator_name(iid, new_name)
                     applied += 1
 
                 status.set(f"Rename JSON: {applied} name(s) applied")
                 msg = f"Applied {applied} rename value(s) to Layout Separator."
                 if skipped_ambiguous:
-                    msg += f"\nSkipped {skipped_ambiguous} ambiguous layout row(s)."
+                    msg += f"\nSkipped {skipped_ambiguous} ambiguous layout-only match(es)."
                 if is_bbs:
-                    msg += "\nBBS Transformer Rename: null_bbs_source rows were matched by Layout."
+                    msg += "\nBBS Transformer layout-only matching is supported when unique."
                 messagebox.showinfo("Layout Separator Rename", msg, parent=win)
             except Exception as exc:
                 messagebox.showerror("Layout Separator Rename", f"Could not import rename JSON:\n{exc}", parent=win)
@@ -21980,31 +24629,43 @@ class App(tk.Tk):
         rename_json_btn.pack(side="right", padx=(0, 8))
 
         def run_jobs():
+            if active_editor.get("save") is not None:
+                active_editor["save"]()
             jobs = []
             for iid in tree.get_children():
                 vals = tree.item(iid, "values")
                 if vals[0] == "Yes":
-                    jobs.append((iid, vals[1], vals[2]))
-                    self.shared_layout_name_map[_pdf_rename_key(source_path, vals[1])] = _layout_sep_display_stem(vals[2], ".dwg") or "Layout"
+                    source_path = iid_to_source[iid]
+                    layout_name = vals[2]
+                    dwg_name = vals[3]
+                    jobs.append((iid, source_path, layout_name, dwg_name))
+                    key = _pdf_rename_key(source_path, layout_name)
+                    if iid in evl_rows:
+                        self.evl_cad_name_map[key] = _layout_sep_display_stem(dwg_name, ".dwg") or "Layout"
+                    else:
+                        self.shared_layout_name_map[key] = _layout_sep_display_stem(dwg_name, ".dwg") or "Layout"
             if not jobs:
-                messagebox.showwarning("Layout Separator", "No layouts are selected.", parent=win); return
+                messagebox.showwarning("Layout Separator", "No layouts are selected.", parent=win)
+                return
             run_btn.configure(state="disabled", text="Generating...")
+
             def worker():
-                success = 0; failed = 0
+                success = 0
+                failed = 0
                 out_dir = Path(out_var.get().strip())
-                for pos, (iid, layout_name, dwg_name) in enumerate(jobs, 1):
-                    self.after(0, status.set, f"{pos}/{len(jobs)}: {layout_name}")
+                for pos, (iid, source_path, layout_name, dwg_name) in enumerate(jobs, 1):
+                    self.after(0, status.set, f"{pos}/{len(jobs)}: {source_path.stem} / {layout_name}")
                     self.after(0, lambda i=iid: tree.set(i, "status", "Processing"))
                     try:
                         dwg_path = out_dir / _layout_sep_safe_filename(dwg_name, ".dwg")
                         create_separated_layout_file(source_path, layout_name, dwg_path, overwrite_var.get(), self._log)
                         success += 1
                         self.after(0, lambda i=iid: tree.set(i, "status", "Created"))
-                        self._log(f"Layout Separator created: {dwg_path.name}", "ok")
+                        self._log(f"Layout Separator created: {dwg_path.name} [{source_path.name} / {layout_name}]", "ok")
                     except Exception as exc:
                         failed += 1
                         self.after(0, lambda i=iid: tree.set(i, "status", "Failed"))
-                        self._log(f"Layout Separator failed {layout_name}: {exc}", "error")
+                        self._log(f"Layout Separator failed {source_path.name} / {layout_name}: {exc}", "error")
                 self.after(0, status.set, f"Complete: {success} created, {failed} failed")
                 self.after(0, run_btn.configure, {"state": "normal", "text": "Generate Separate DWGs"})
                 self.after(0, lambda: messagebox.showinfo("Layout Separator", f"Complete.\nCreated: {success}\nFailed: {failed}\n\nOutput: {out_dir}", parent=win))
@@ -22016,8 +24677,102 @@ class App(tk.Tk):
         if selected:
             variable.set(selected)
 
+    def _show_convert_name_preview(self):
+        """Show the final currently-applied PDF names before starting Convert All.
+
+        This is intentionally lightweight and does not reopen DWGs. When Merge
+        Layouts is ON, the final merged PDF name is known exactly per DWG. When
+        Merge Layouts is OFF, explicit layout rename entries are shown; layouts
+        without an explicit rename continue to use the normal DWG__Layout default.
+        """
+        if self.running:
+            return
+
+        if not self.files:
+            self._scan_files(silent=True)
+        if not self.files:
+            messagebox.showwarning("No CAD files", "No CAD files were found in the selected folder.")
+            return
+
+        cad_files = [Path(f) for f in self.files]
+        merge_mode = bool(self.merge_layouts.get())
+
+        win = tk.Toplevel(self)
+        win.title("Convert All - Applied PDF Names")
+        win.geometry("760x470")
+        win.minsize(620, 380)
+        win.configure(bg=COLORS["bg"])
+        win.transient(self)
+        win.grab_set()
+
+        header = tk.Frame(win, bg=COLORS["bg"], padx=16, pady=14)
+        header.pack(fill="x")
+        tk.Label(header, text="Applied PDF Names", bg=COLORS["bg"], fg=COLORS["text"],
+                 font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        mode_text = (
+            "Merge layouts is ON - these are the final merged PDF filenames."
+            if merge_mode else
+            "Merge layouts is OFF - explicit layout names are shown; unlisted layouts use DWG__Layout defaults."
+        )
+        tk.Label(header, text=mode_text, bg=COLORS["bg"], fg=COLORS["subtext"],
+                 font=("Segoe UI", 9), anchor="w").pack(anchor="w", pady=(4, 0))
+
+        body = tk.Frame(win, bg=COLORS["bg"], padx=16)
+        body.pack(fill="both", expand=True)
+        tree = ttk.Treeview(body, columns=("drawing", "pdf"), show="headings", selectmode="browse")
+        tree.heading("drawing", text="Drawing / Layout")
+        tree.heading("pdf", text="Applied PDF Filename")
+        tree.column("drawing", width=300, anchor="w", stretch=True)
+        tree.column("pdf", width=400, anchor="w", stretch=True)
+        ybar = ttk.Scrollbar(body, orient="vertical", command=tree.yview, style="Dark.Vertical.TScrollbar")
+        tree.configure(yscrollcommand=ybar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        ybar.pack(side="right", fill="y")
+
+        if merge_mode:
+            for cad in cad_files:
+                default = cad.stem
+                custom = ""
+                for key in _pdf_rename_keys(cad, "__MERGED__"):
+                    custom = self.pdf_rename_map.get(key, "")
+                    if custom:
+                        break
+                stem = _pdf_safe_stem(custom or default, default)
+                tree.insert("", "end", values=(cad.name, stem + ".pdf"))
+        else:
+            explicit_count = 0
+            for cad in cad_files:
+                prefix = f"stem:{cad.stem.lower()}||"
+                seen_layouts = set()
+                for key, value in self.pdf_rename_map.items():
+                    if not str(key).startswith(prefix):
+                        continue
+                    layout_key = str(key)[len(prefix):]
+                    if not layout_key or layout_key == "__merged__" or layout_key in seen_layouts:
+                        continue
+                    seen_layouts.add(layout_key)
+                    explicit_count += 1
+                    tree.insert("", "end", values=(f"{cad.name} / {layout_key}", _pdf_safe_stem(value, cad.stem) + ".pdf"))
+                if not seen_layouts:
+                    tree.insert("", "end", values=(cad.name, "<default: DWG__Layout.pdf>"))
+
+        footer = tk.Frame(win, bg=COLORS["bg"], padx=16, pady=14)
+        footer.pack(fill="x")
+
+        def edit_names():
+            win.destroy()
+            self.after(50, lambda: self._open_pdf_renamer(start_conversion=True))
+
+        def start_now():
+            win.destroy()
+            self.after(50, self._begin_convert)
+
+        ttk.Button(footer, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(footer, text="PDF Rename Manager", command=edit_names).pack(side="right", padx=(0, 8))
+        ttk.Button(footer, text="Start Conversion", style="Accent.TButton", command=start_now).pack(side="right", padx=(0, 8))
+
     def _start_convert(self):
-        """Show the PDF naming dialog automatically, then begin conversion."""
+        """Preview applied PDF names, then start conversion on confirmation."""
         if self.running:
             return
         if MISSING:
@@ -22028,13 +24783,10 @@ class App(tk.Tk):
         if not self.files:
             messagebox.showwarning("No CAD files", "No CAD files were found in the selected folder.")
             return
-        if any(str(f).lower().endswith(".dwg") for f in self.files):
-            self._open_pdf_renamer(start_conversion=True)
-            return
-        self._begin_convert()
+        self._show_convert_name_preview()
 
     def _begin_convert(self):
-        """Start conversion after PDF output names have been reviewed/applied."""
+        """Start conversion using the currently configured output names/settings."""
         if self.running:
             return
         if not self.files:
@@ -22057,8 +24809,24 @@ class App(tk.Tk):
 
     def _run_convert(self, files: List[Path], out_dir: Path, settings: dict):
         created_all: List[Path] = []
-        failed: List[str] = []
         started = time.time()
+
+        # Batch-level accounting safeguard. Every queued CAD file must finish in
+        # one of these terminal states; a file may never silently disappear from
+        # the conversion loop because of an AutoCAD/COM interruption.
+        batch_state: Dict[str, str] = {str(Path(f)): "PENDING" for f in files}
+        batch_error: Dict[str, str] = {}
+
+        def _append_created(paths: List[Path]) -> None:
+            # Preserve order while avoiding duplicates when a whole DWG is
+            # recovered on a later retry pass.
+            known = {str(Path(x)).lower() for x in created_all}
+            for item in paths or []:
+                key = str(Path(item)).lower()
+                if key not in known:
+                    created_all.append(Path(item))
+                    known.add(key)
+
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             total = len(files)
@@ -22071,24 +24839,122 @@ class App(tk.Tk):
                 settings["plot_log_map"] = {}
                 settings["_first_autocad_layout_plot_setup"] = None
                 settings["_cpc_force_master"] = None
+                self._cpc_preview_master = None
+                self._cpc_preview_last_applied = None
                 settings["_batch_files"] = [str(p) for p in files]
-                self._log("DWG batch mode: CAD Plot Center Method = locked Force-Master engine.", "info")
+                self._log("CAD Plot Center MASTER cache cleared. Current MASTER settings will be re-read fresh from AutoCAD.", "info")
+                self._log("DWG batch mode: CAD Plot Center Method = fresh MASTER extraction, then Custom-style plot engine.", "info")
                 self._log(f"MASTER selection: {settings.get('cpc_master_mode') or 'Auto Select'}", "muted")
+
+            # Initial pass: explicitly mark each file PROCESSING before entering
+            # conversion, then SUCCESS or FAILED afterwards.
             for file_index, cad_file in enumerate(files, start=1):
+                cad_file = Path(cad_file)
+                state_key = str(cad_file)
+                batch_state[state_key] = "PROCESSING"
                 self.after(0, self.status_text.set, f"{file_index}/{total}: {cad_file.name}")
 
                 def progress_layout(cur: int, layouts: int, file_index=file_index):
-                    value = int(((file_index - 1) + cur / max(1, layouts)) / total * 100)
+                    value = int(((file_index - 1) + cur / max(1, layouts)) / max(1, total) * 100)
                     self.after(0, self.progress.configure, {"value": value})
 
                 try:
                     made = convert_one_cad(cad_file, out_dir, settings, self._log, progress_layout)
-                    created_all.extend(made)
-                    if not made:
-                        failed.append(cad_file.name)
+                    if settings.get("_cpc_force_master") is not None:
+                        self._cpc_preview_master = settings.get("_cpc_force_master")
+                    if settings.get("_cpc_last_applied_settings") is not None:
+                        self._cpc_preview_last_applied = settings.get("_cpc_last_applied_settings")
+                    if made:
+                        _append_created(made)
+                        batch_state[state_key] = "SUCCESS"
+                        batch_error.pop(state_key, None)
+                    else:
+                        batch_state[state_key] = "FAILED"
+                        batch_error[state_key] = "conversion returned no output"
+                        self._log(f"DWG batch initial pass produced no output: {cad_file.name}; queued for DWG retry.", "warn")
                 except Exception as exc:
-                    failed.append(cad_file.name)
-                    self._log(f"Failed {cad_file.name}: {exc}", "error")
+                    batch_state[state_key] = "FAILED"
+                    batch_error[state_key] = str(exc)
+                    self._log(f"Failed {cad_file.name}: {exc}; queued for DWG retry.", "error")
+
+            # Anything not terminal after the initial loop is treated as skipped.
+            # This is the key anti-skip safeguard.
+            for cad_file in files:
+                key = str(Path(cad_file))
+                if batch_state.get(key) not in ("SUCCESS", "FAILED"):
+                    previous = batch_state.get(key, "MISSING")
+                    batch_state[key] = "FAILED"
+                    batch_error[key] = f"unaccounted batch state: {previous}"
+                    self._log(
+                        f"DWG batch safeguard detected skipped/unaccounted file: {Path(cad_file).name} "
+                        f"(state={previous}); queued for retry.",
+                        "warn",
+                    )
+
+            # Whole-DWG recovery. This is independent of the existing per-layout
+            # retry logic inside CAD Plot Center; it catches a DWG that was never
+            # processed completely at all (open/COM/batch-loop interruption).
+            for retry_pass in range(1, CPC_FAILED_DWG_RETRY_PASSES + 1):
+                retry_files = [Path(f) for f in files if batch_state.get(str(Path(f))) != "SUCCESS"]
+                if not retry_files:
+                    break
+                self._log(
+                    f"DWG batch retry pass {retry_pass}/{CPC_FAILED_DWG_RETRY_PASSES}: "
+                    f"retrying {len(retry_files)} non-success DWG file(s) only.",
+                    "warn",
+                )
+
+                for retry_index, cad_file in enumerate(retry_files, start=1):
+                    key = str(cad_file)
+                    batch_state[key] = "PROCESSING"
+                    self.after(
+                        0,
+                        self.status_text.set,
+                        f"DWG retry {retry_pass}/{CPC_FAILED_DWG_RETRY_PASSES}: "
+                        f"{retry_index}/{len(retry_files)} {cad_file.name}",
+                    )
+
+                    def retry_progress_layout(cur: int, layouts: int):
+                        # Keep progress near completion during recovery passes.
+                        frac = cur / max(1, layouts)
+                        value = min(99, 90 + int(frac * 9))
+                        self.after(0, self.progress.configure, {"value": value})
+
+                    try:
+                        self._log(f"Retrying whole DWG: {cad_file.name}", "info")
+                        made = convert_one_cad(cad_file, out_dir, settings, self._log, retry_progress_layout)
+                        if settings.get("_cpc_force_master") is not None:
+                            self._cpc_preview_master = settings.get("_cpc_force_master")
+                        if settings.get("_cpc_last_applied_settings") is not None:
+                            self._cpc_preview_last_applied = settings.get("_cpc_last_applied_settings")
+                        if made:
+                            _append_created(made)
+                            batch_state[key] = "SUCCESS"
+                            batch_error.pop(key, None)
+                            self._log(f"DWG batch retry recovered: {cad_file.name}", "ok")
+                        else:
+                            batch_state[key] = "FAILED"
+                            batch_error[key] = "conversion returned no output"
+                            self._log(f"DWG batch retry {retry_pass} still produced no output: {cad_file.name}", "warn")
+                    except Exception as exc:
+                        batch_state[key] = "FAILED"
+                        batch_error[key] = str(exc)
+                        self._log(f"DWG batch retry {retry_pass} error for {cad_file.name}: {exc}", "warn")
+
+                # Recheck the invariant after every retry pass. PROCESSING/PENDING
+                # is never allowed to survive into the next pass silently.
+                for cad_file in retry_files:
+                    key = str(cad_file)
+                    if batch_state.get(key) not in ("SUCCESS", "FAILED"):
+                        previous = batch_state.get(key, "MISSING")
+                        batch_state[key] = "FAILED"
+                        batch_error[key] = f"unaccounted retry state: {previous}"
+                        self._log(
+                            f"DWG batch safeguard re-queued {cad_file.name}; state after retry was {previous}.",
+                            "warn",
+                        )
+
+            failed_files = [Path(f).name for f in files if batch_state.get(str(Path(f))) != "SUCCESS"]
 
             if settings.get("super_merge") and created_all:
                 master = out_dir / "_ALL_DRAWINGS.pdf"
@@ -22107,10 +24973,21 @@ class App(tk.Tk):
                     self._log(f"Master merge failed: {exc}", "error")
 
             elapsed = time.time() - started
-            self._log(f"Done in {elapsed:.1f}s. Created/processed {len(created_all)} PDF file(s).", "ok")
-            if failed:
-                self._log("Failed or empty: " + ", ".join(failed), "warn")
-            self.after(0, self.status_text.set, f"Done - {len(created_all)} PDF(s)")
+            success_count = sum(1 for state in batch_state.values() if state == "SUCCESS")
+            self._log(
+                f"Done in {elapsed:.1f}s. DWGs: {success_count}/{len(files)} successful; "
+                f"created/processed {len(created_all)} PDF file(s).",
+                "ok" if not failed_files else "warn",
+            )
+            if failed_files:
+                self._log("Final failed DWG(s): " + ", ".join(failed_files), "error")
+                for f in files:
+                    key = str(Path(f))
+                    if batch_state.get(key) != "SUCCESS" and batch_error.get(key):
+                        self._log(f"  {Path(f).name}: {batch_error[key]}", "muted")
+            else:
+                self._log("DWG batch accounting complete: every queued file reached SUCCESS.", "ok")
+            self.after(0, self.status_text.set, f"Done - {success_count}/{len(files)} DWG(s), {len(created_all)} PDF(s)")
         finally:
             if str(settings.get("dwg_plot_method") or "").strip() == FORCE_METHOD_NAME:
                 try:
